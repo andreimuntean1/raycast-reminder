@@ -4,9 +4,11 @@
 
 **Goal:** A personal-use Raycast extension that creates one-time and recurring reminders from natural language and fires reliable, persistent local macOS notifications via `launchd`.
 
-**Architecture:** The Raycast extension (TypeScript) parses natural language into a fire time + optional recurrence rule, persists it to a lock-guarded JSON file, and generates one `launchd` LaunchAgent per reminder. At the scheduled wall-clock time `launchd` invokes a tiny signed Swift app bundle (`Reminder.app`) that displays a persistent alert notification and, for one-time reminders, self-cleans. All user text is treated as untrusted and never reaches a shell or a string-templated plist.
+**Architecture:** The Raycast extension (TypeScript) parses natural language into a fire time + optional recurrence rule, persists it to a lock-guarded JSON file, and generates one `launchd` LaunchAgent per reminder. At the scheduled wall-clock time `launchd` invokes a small Node fire script (`notify.js`) that displays the notification via the `terminal-notifier` CLI and, for one-time reminders, self-cleans by reusing the extension's own store/lock/launchctl modules. All user text is treated as untrusted and never reaches a shell or a string-templated plist.
 
-**Tech Stack:** TypeScript, `@raycast/api`, `chrono-node` (NL time parsing), `plist` (safe plist serialization), Vitest (tests), Swift + `UNUserNotificationCenter` (notifier), `launchd`/`launchctl`.
+> **Revision note:** the original design used a compiled Swift `.app` around `UNUserNotificationCenter`. That was built and empirically tested against a real `launchd` GUI-domain agent during implementation and found fundamentally broken — `requestAuthorization` silently auto-denies with no system prompt for any process `launchd` spawns fresh, regardless of signing or bundle registration (matches a root cause an Apple DTS engineer gave for the identical scenario on the [Apple Developer Forums](https://developer.apple.com/forums/thread/804854)). `osascript display notification` was tested next and also failed silently (exited clean, nothing appeared on screen). `terminal-notifier` was tested last and delivered visibly under the same real-launchd conditions, confirmed by the user. See `SPEC.md` §9.0 for the full account. Tasks 1–5 below are unaffected; Tasks 6–10 reflect the revised design.
+
+**Tech Stack:** TypeScript, `@raycast/api`, `chrono-node` (NL time parsing), `plist` (safe plist serialization), Vitest (tests), `terminal-notifier` (Homebrew, notification delivery), `launchd`/`launchctl`.
 
 ## Global Constraints
 
@@ -14,13 +16,12 @@ Copied verbatim from `SPEC.md`. Every task's requirements implicitly include thi
 
 - Delivery target is **Mac-only, local**. No network, accounts, or cloud. (§3)
 - **No gradients anywhere.** Clean, minimalist, modern UI. Phosphor icons throughout. (§2, §12)
-- Notifier bundle id is the stable string `dev.andreimuntean.raycastreminder.notifier`. (§17)
+- `terminal-notifier` (Homebrew) is a hard runtime dependency for notification delivery; hard-error with install instructions if missing. (§9, §17)
 - LaunchAgent label format is `dev.andreimuntean.raycastreminder.<id>` where `<id>` is a UUID. (§7)
 - Store path: `~/Library/Application Support/raycast-reminder/reminders.json`. (§6)
 - **S1** — Plists are produced by a plist serializer, never string templating; validated with `plutil -lint`. (§15)
 - **S2** — All process execution uses arg-array exec (`execFile`/`spawn`), never a shell string. User text passes only as data, after a `--` separator, never in flag position. (§15)
-- **S3** — `Reminder.app` is built once, gated on the source-file hash. Never rebuild on a version bump that did not change the Swift source (an ad-hoc re-sign changes the cdhash and silently voids the TCC notification grant). (§9, §15)
-- **S4** — The notifier derives every path it deletes from a UUID-validated `--id`, never from a free-form JSON field. (§15)
+- **S4** — The fire script derives every path it deletes from a UUID-validated `--id`, never from a free-form JSON field. (§15)
 - **S5** — Every read-modify-write of `reminders.json` is guarded by an exclusive cross-process lock; act only after re-checking state inside the lock. (§6, §11, §15)
 - `RunAtLoad` is always `false` — a reminder must never fire merely because the agent reloaded at boot. (§7)
 - Recurrence is limited to: daily, weekly (single weekday), weekdays (Mon–Fri), monthly (day-of-month), hourly. Anything else falls back to a one-time reminder. (§8)
@@ -43,15 +44,15 @@ Copied verbatim from `SPEC.md`. Every task's requirements implicitly include thi
 | `src/lib/parser.ts` | NL → `{ fireAt, recurrence, text }`. |
 | `src/lib/plist.ts` | Recurrence/one-time → calendar dict; safe plist string. |
 | `src/lib/launchctl.ts` | `bootstrap` / `bootout` wrappers (arg-array exec). |
-| `src/lib/install.ts` | Build + ad-hoc sign `Reminder.app`, source-hash gated; `--prime`. |
+| `src/lib/notifier.ts` | Resolve `terminal-notifier` binary path (hard-error if missing); write `notify.js`. |
+| `notify/notify.js` | Fire script `launchd` invokes: deliver via `terminal-notifier`, `--oneshot` self-clean. |
 | `src/lib/reconcile.ts` | Fire overdue one-time reminders on open; double-fire guard. |
 | `src/lib/schedule.ts` | Orchestration: create / delete a reminder end-to-end. |
 | `src/create-reminder.tsx` | "Create Reminder" command (NL field + confirmation). |
 | `src/reminders.tsx` | "Reminders" list command (view / delete / edit). |
-| `swift/Reminder.swift` | Notifier source: `--prime`, deliver, `--oneshot` self-clean. |
 | `tests/*.test.ts` | Vitest unit tests per lib module. |
 
-Dependency order: `types`/`paths` → `lock` → `store` → (`parser`, `plist`) → `launchctl` → `Reminder.swift` → `install` → `schedule` → `reconcile` → UI commands.
+Dependency order: `types`/`paths` → `lock` → `store` → (`parser`, `plist`) → `launchctl` → `notifier`/`notify.js` → `schedule` → `reconcile` → UI commands.
 
 ---
 
@@ -964,395 +965,293 @@ git commit -m "feat: add launchctl bootstrap and bootout wrappers" -m " * Loadin
 
 ---
 
-## Task 6: Swift notifier (`Reminder.app`)
+## Task 6: `notify.js` fire script
 
 **Files:**
-- Create: `swift/Reminder.swift`
-- Create: `swift/Info.plist.template`
-- Create: `swift/build.sh`
+- Create: `notify/notify.js`
+- Test: `tests/notify-args.test.ts`, `tests/notify-paths.test.ts`
 
 **Interfaces:**
-- Produces a CLI at `Reminder.app/Contents/MacOS/Reminder` with:
-  - `Reminder --prime` — request notification authorization, then exit.
-  - `Reminder [--oneshot --id <uuid>] [--missed] -- <body>` — deliver a persistent alert titled "Reminder" (or "Reminder (missed)"), then, if `--oneshot`, self-clean under the shared lock.
-- Self-clean protocol matches `src/lib/lock.ts` and `src/lib/store.ts` exactly (mkdir lock on `~/Library/Application Support/raycast-reminder/reminders.json.lock`; edit `reminders.json`; `launchctl bootout`; `rm` its own plist).
+- Produces a self-contained CommonJS Node script (no imports from `src/lib` — plain `node notify.js` cannot `require()` TypeScript sources without extra tooling, and adding a build step just for this would undercut the "small, direct fire script" goal), invoked as:
+  - `node notify.js [--oneshot --id <uuid>] [--missed] -- <body>` — deliver via `terminal-notifier`, titled "Reminder" (or "Reminder (missed)"), then, if `--oneshot`, self-clean.
+- It duplicates the small set of constants/protocol from `src/lib/paths.ts` and `src/lib/lock.ts` (support dir, store path, lock mkdir protocol, label format) rather than sharing code across the TS/CommonJS boundary. `tests/notify-paths.test.ts` guards this duplication by asserting `notify.js`'s path derivation agrees with `src/lib/paths.ts` for the same id, so the two can never silently drift.
+- Exports (via `module.exports`, for the test in Step 4) : `parseArgs`, `isUuid`, `plistPathFor`, `labelFor`.
 
-> This task is validated by build + manual smoke tests (a signed `.app` and TCC prompts cannot run under Vitest).
+> Validated by unit tests for arg parsing/path derivation, plus a manual smoke test against a real `launchd` GUI-domain agent — a cold `launchd`-spawned process behaves differently from one invoked directly in a shell, per `SPEC.md` §9.0, so a direct-shell run alone would not prove delivery.
 
-- [ ] **Step 1: Write `swift/Reminder.swift`**
+- [ ] **Step 1: Write `notify/notify.js`**
 
-```swift
-import Foundation
-import UserNotifications
+```js
+#!/usr/bin/env node
+"use strict";
 
-// ---- Paths (must match src/lib/paths.ts) --------------------------------
-let home = FileManager.default.homeDirectoryForCurrentUser
-let supportDir = home.appendingPathComponent("Library/Application Support/raycast-reminder")
-let storeURL = supportDir.appendingPathComponent("reminders.json")
-let lockURL = supportDir.appendingPathComponent("reminders.json.lock")
-let launchAgentsDir = home.appendingPathComponent("Library/LaunchAgents")
-let labelPrefix = "dev.andreimuntean.raycastreminder"
+const { execFileSync } = require("node:child_process");
+const { readFileSync, writeFileSync, renameSync, rmSync, mkdirSync, statSync } = require("node:fs");
+const { homedir } = require("node:os");
+const { join } = require("node:path");
 
-// ---- Arg parsing (S2: body is literal data after `--`) ------------------
-struct Args {
-    var prime = false
-    var oneshot = false
-    var missed = false
-    var id: String? = nil
-    var body: String = ""
+// Mirrors src/lib/paths.ts — duplicated (not shared) because this script
+// runs standalone via `node notify.js`, outside the TS/esbuild toolchain.
+const SUPPORT_DIR = join(homedir(), "Library", "Application Support", "raycast-reminder");
+const STORE_PATH = join(SUPPORT_DIR, "reminders.json");
+const LOCK_PATH = join(SUPPORT_DIR, "reminders.json.lock");
+const LAUNCH_AGENTS_DIR = join(homedir(), "Library", "LaunchAgents");
+const LABEL_PREFIX = "dev.andreimuntean.raycastreminder";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const isUuid = (s) => UUID_RE.test(s);
+function labelFor(id) {
+  if (!isUuid(id)) throw new Error(`refusing to build label for non-UUID id: ${id}`);
+  return `${LABEL_PREFIX}.${id}`;
+}
+function plistPathFor(id) { return join(LAUNCH_AGENTS_DIR, `${labelFor(id)}.plist`); }
+
+function parseArgs(argv) {
+  const out = { oneshot: false, missed: false, id: null, body: "" };
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === "--oneshot") out.oneshot = true;
+    else if (tok === "--missed") out.missed = true;
+    else if (tok === "--id") out.id = argv[++i];
+    else if (tok === "--") { out.body = argv.slice(i + 1).join(" "); break; }
+  }
+  return out;
 }
 
-func parseArgs(_ argv: [String]) -> Args {
-    var a = Args()
-    var i = 0
-    while i < argv.count {
-        let tok = argv[i]
-        switch tok {
-        case "--prime": a.prime = true
-        case "--oneshot": a.oneshot = true
-        case "--missed": a.missed = true
-        case "--id": i += 1; if i < argv.count { a.id = argv[i] }
-        case "--":
-            a.body = argv[(i + 1)...].joined(separator: " ")
-            return a
-        default: break
-        }
-        i += 1
-    }
-    return a
+function resolveTerminalNotifier() {
+  for (const p of ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"]) {
+    try { execFileSync(p, ["-help"], { stdio: "ignore" }); return p; } catch { /* try next */ }
+  }
+  try { return execFileSync("which", ["terminal-notifier"], { encoding: "utf8" }).trim(); }
+  catch { throw new Error("terminal-notifier not found. Install with: brew install terminal-notifier"); }
 }
 
-let uuidRegex = try! NSRegularExpression(
-    pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    options: [.caseInsensitive])
-
-func isUuid(_ s: String) -> Bool {
-    let range = NSRange(s.startIndex..., in: s)
-    return uuidRegex.firstMatch(in: s, range: range) != nil
+// mkdir-based exclusive lock, matching src/lib/lock.ts's protocol exactly so
+// the two processes never race (S5). See tests/notify-paths.test.ts.
+function withLock(fn) {
+  mkdirSync(SUPPORT_DIR, { recursive: true });
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try { mkdirSync(LOCK_PATH); break; }
+    catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      try { if (Date.now() - statSync(LOCK_PATH).mtimeMs > 30000) { rmSync(LOCK_PATH, { recursive: true }); continue; } }
+      catch { /* lock vanished; retry */ }
+      if (Date.now() > deadline) break; // proceed rather than hang the fire script
+    }
+  }
+  try { return fn(); } finally { try { rmSync(LOCK_PATH, { recursive: true }); } catch { /* already released */ } }
 }
 
-// ---- Cross-process lock (mkdir; matches lock.ts) ------------------------
-func withLock<T>(_ fn: () throws -> T) rethrows -> T {
-    let fm = FileManager.default
-    try? fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
-    let deadline = Date().addingTimeInterval(5)
-    while true {
-        do {
-            try fm.createDirectory(at: lockURL, withIntermediateDirectories: false)
-            break
-        } catch {
-            if let attrs = try? fm.attributesOfItem(atPath: lockURL.path),
-               let mtime = attrs[.modificationDate] as? Date,
-               Date().timeIntervalSince(mtime) > 30 {
-                try? fm.removeItem(at: lockURL) // steal stale
-                continue
-            }
-            if Date() > deadline { break } // proceed rather than hang the notifier
-            Thread.sleep(forTimeInterval: 0.03)
-        }
-    }
-    defer { try? fm.removeItem(at: lockURL) }
-    return try fn()
+function selfClean(id) {
+  if (!isUuid(id)) return; // S4: never act on a non-UUID id
+  withLock(() => {
+    let store;
+    try { store = JSON.parse(readFileSync(STORE_PATH, "utf8")); } catch { return; }
+    if (!store || !Array.isArray(store.reminders)) return;
+    store.reminders = store.reminders.filter((r) => r.id !== id);
+    const tmp = `${STORE_PATH}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
+    renameSync(tmp, STORE_PATH);
+  });
+  try { execFileSync("launchctl", ["bootout", `gui/${process.getuid()}/${labelFor(id)}`]); } catch { /* already gone */ }
+  try { rmSync(plistPathFor(id), { force: true }); } catch { /* ignore */ }
 }
 
-// ---- One-shot self-clean (S4: paths derived from validated id) ----------
-func selfClean(id: String) {
-    guard isUuid(id) else { return }
-    let label = "\(labelPrefix).\(id)"
-    let plistURL = launchAgentsDir.appendingPathComponent("\(label).plist")
-
-    withLock {
-        if let data = try? Data(contentsOf: storeURL),
-           var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           var reminders = obj["reminders"] as? [[String: Any]] {
-            reminders.removeAll { ($0["id"] as? String) == id }
-            obj["reminders"] = reminders
-            if let out = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]) {
-                let tmp = storeURL.appendingPathExtension("swifttmp")
-                try? out.write(to: tmp)
-                try? FileManager.default.removeItem(at: storeURL)
-                try? FileManager.default.moveItem(at: tmp, to: storeURL)
-            }
-        }
-    }
-
-    // bootout own agent (arg array, no shell — S2)
-    let uid = getuid()
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    p.arguments = ["bootout", "gui/\(uid)/\(label)"]
-    try? p.run(); p.waitUntilExit()
-
-    try? FileManager.default.removeItem(at: plistURL)
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const binary = resolveTerminalNotifier();
+  execFileSync(binary, [
+    "-title", args.missed ? "Reminder (missed)" : "Reminder",
+    "-message", args.body,
+    "-sound", "default",
+  ]); // S2: arg array, no shell; body is data only
+  if (args.oneshot && args.id) selfClean(args.id);
 }
 
-// ---- Delivery -----------------------------------------------------------
-let args = parseArgs(Array(CommandLine.arguments.dropFirst()))
-let center = UNUserNotificationCenter.current()
-let done = DispatchSemaphore(value: 0)
+if (require.main === module) main();
 
-func finish() { done.signal() }
-
-center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-    if args.prime {
-        finish(); return
-    }
-    guard granted else {
-        // Authorization not granted; exit non-fatally (up-front --prime is the norm).
-        finish(); return
-    }
-    let content = UNMutableNotificationContent()
-    content.title = args.missed ? "Reminder (missed)" : "Reminder"
-    content.body = args.body
-    content.sound = .default
-    let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-    center.add(req) { _ in
-        if args.oneshot, let id = args.id { selfClean(id: id) }
-        finish()
-    }
-}
-
-// Stay alive until async delivery completes (bounded).
-_ = done.wait(timeout: .now() + 10)
+module.exports = { parseArgs, isUuid, labelFor, plistPathFor };
 ```
 
-- [ ] **Step 2: Write `swift/Info.plist.template`**
+- [ ] **Step 2: Write the arg-parsing and path-derivation tests**
 
-```xml
+`tests/notify-args.test.ts`:
+```ts
+import { describe, it, expect } from "vitest";
+import { parseArgs } from "../notify/notify.js";
+
+describe("notify.js parseArgs", () => {
+  it("parses a one-shot reminder", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    expect(parseArgs(["--oneshot", "--id", id, "--", "Call mom"]))
+      .toEqual({ oneshot: true, missed: false, id, body: "Call mom" });
+  });
+
+  it("parses a recurring reminder (no --oneshot)", () => {
+    expect(parseArgs(["--", "Take pills"]))
+      .toEqual({ oneshot: false, missed: false, id: null, body: "Take pills" });
+  });
+
+  it("treats a body that looks like a flag as literal data (S2)", () => {
+    expect(parseArgs(["--", "--oneshot pretend flag; rm -rf ~"]).body)
+      .toBe("--oneshot pretend flag; rm -rf ~");
+  });
+
+  it("marks a missed/backstop delivery", () => {
+    expect(parseArgs(["--missed", "--", "Overdue"]).missed).toBe(true);
+  });
+});
+```
+
+`tests/notify-paths.test.ts` (guards the src/lib/paths.ts ↔ notify.js duplication):
+```ts
+import { describe, it, expect } from "vitest";
+import { labelFor as tsLabelFor, plistPathFor as tsPlistPathFor } from "../src/lib/paths";
+import { labelFor as jsLabelFor, plistPathFor as jsPlistPathFor, isUuid } from "../notify/notify.js";
+
+const ID = "11111111-1111-4111-8111-111111111111";
+
+describe("notify.js path derivation matches src/lib/paths.ts", () => {
+  it("labelFor agrees", () => { expect(jsLabelFor(ID)).toBe(tsLabelFor(ID)); });
+  it("plistPathFor agrees", () => { expect(jsPlistPathFor(ID)).toBe(tsPlistPathFor(ID)); });
+  it("both reject a non-UUID id", () => {
+    expect(isUuid("../evil")).toBe(false);
+    expect(() => jsLabelFor("../evil")).toThrow();
+  });
+});
+```
+
+- [ ] **Step 3: Run tests to verify they pass**
+
+Run: `npx vitest run tests/notify-args.test.ts tests/notify-paths.test.ts`
+Expected: PASS (7 tests total).
+
+- [ ] **Step 4: Manual smoke — real launchd delivery**
+
+`terminal-notifier` behaves differently when invoked directly from a shell vs. spawned cold by `launchd` (§9.0) — this smoke test must go through a real agent, not a direct shell call.
+
+```bash
+brew list terminal-notifier >/dev/null 2>&1 || brew install terminal-notifier
+mkdir -p /tmp/rr-smoke
+cat > /tmp/rr-smoke/smoke.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>Reminder</string>
-  <key>CFBundleDisplayName</key><string>Reminder</string>
-  <key>CFBundleIdentifier</key><string>dev.andreimuntean.raycastreminder.notifier</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleExecutable</key><string>Reminder</string>
-  <key>LSUIElement</key><true/>
-</dict>
-</plist>
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.andreimuntean.raycastreminder.smoketest</string>
+  <key>ProgramArguments</key><array>
+    <string>$(command -v node)</string>
+    <string>$(pwd)/notify/notify.js</string>
+    <string>--</string><string>Smoke test body</string>
+  </array>
+  <key>RunAtLoad</key><false/>
+</dict></plist>
+EOF
+launchctl bootstrap gui/$(id -u) /tmp/rr-smoke/smoke.plist
+launchctl kickstart -p gui/$(id -u)/dev.andreimuntean.raycastreminder.smoketest
+sleep 2
+launchctl bootout gui/$(id -u)/dev.andreimuntean.raycastreminder.smoketest
+rm -rf /tmp/rr-smoke
 ```
+Expected: a "Reminder" notification with body "Smoke test body" visibly appears on screen. Confirm visually — a clean exit code is not sufficient evidence (§9.0: `osascript` exited clean but delivered nothing).
 
-- [ ] **Step 3: Write `swift/build.sh`**
+- [ ] **Step 5: Commit**
 
 ```bash
-#!/bin/bash
-# Usage: build.sh <output-dir>
-# Produces <output-dir>/Reminder.app, ad-hoc signed.
-set -euo pipefail
-
-OUT_DIR="$1"
-HERE="$(cd "$(dirname "$0")" && pwd)"
-APP="$OUT_DIR/Reminder.app"
-
-command -v swiftc >/dev/null 2>&1 || {
-  echo "swiftc not found. Install the Xcode Command Line Tools: xcode-select --install" >&2
-  exit 1
-}
-
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
-cp "$HERE/Info.plist.template" "$APP/Contents/Info.plist"
-swiftc -O "$HERE/Reminder.swift" -o "$APP/Contents/MacOS/Reminder"
-codesign -s - --force "$APP"   # ad-hoc; stable because we rebuild only on source change (S3)
-echo "$APP"
-```
-
-- [ ] **Step 4: Build the app**
-
-Run:
-```bash
-chmod +x swift/build.sh
-./swift/build.sh /tmp/rr-build
-```
-Expected: prints `/tmp/rr-build/Reminder.app`; no errors. If `swiftc` is missing, it prints the `xcode-select --install` message and exits 1.
-
-- [ ] **Step 5: Manual smoke — prime + deliver**
-
-Run:
-```bash
-/tmp/rr-build/Reminder.app/Contents/MacOS/Reminder --prime
-# grant the permission prompt, then:
-/tmp/rr-build/Reminder.app/Contents/MacOS/Reminder -- "Smoke test body"
-```
-Expected: a persistent "Reminder" notification with body "Smoke test body" appears and stays until dismissed (after you set the Reminder app to Alert style in System Settings → Notifications).
-
-- [ ] **Step 6: Verify injection safety of the body**
-
-Run:
-```bash
-/tmp/rr-build/Reminder.app/Contents/MacOS/Reminder -- "--oneshot pretending to be a flag; touch /tmp/should-not-exist"
-test ! -e /tmp/should-not-exist && echo "OK: body treated as data"
-```
-Expected: prints `OK: body treated as data`; the notification body is the literal string; no file created.
-
-- [ ] **Step 7: Commit**
-
-```bash
-git add swift/Reminder.swift swift/Info.plist.template swift/build.sh
-git commit -m "feat: add Swift notifier app with self-clean" -m " * UNUserNotificationCenter refuses to run outside an app bundle, so the notifier
-   is a minimal signed .app rather than a bare CLI binary.
- * One-time reminders self-clean under the shared lock and derive every deleted
-   path from a validated id, so a tampered index cannot redirect a delete (S4)."
+git add notify/notify.js tests/notify-args.test.ts tests/notify-paths.test.ts
+git commit -m "feat: add terminal-notifier fire script" -m " * UNUserNotificationCenter was empirically found to auto-deny with no prompt for
+   any process launchd spawns fresh; terminal-notifier was tested under the same
+   real-launchd conditions and delivered visibly (SPEC S9.0).
+ * The script is standalone (no TS imports) since launchd invokes it directly via
+   node; a path-derivation test guards it from drifting out of sync with paths.ts."
 ```
 
 ---
 
-## Task 7: Notifier install (source-hash gated, S3)
+## Task 7: `terminal-notifier` resolution + schedule orchestration + reconcile
 
 **Files:**
-- Create: `src/lib/install.ts`
-- Test: `tests/install.test.ts`
+- Create: `src/lib/notifier.ts`, `src/lib/schedule.ts`, `src/lib/reconcile.ts`
+- Test: `tests/notifier.test.ts`, `tests/schedule.test.ts`
 
 **Interfaces:**
-- Consumes: `SUPPORT_DIR`.
+- Consumes: `parse`, `nextOccurrence`, `calendarForOneTime`, `calendarForRecurrence`, `buildPlist`, `bootstrap`, `bootout`, `mutateStore`, `removeReminder`, `readStore`, `plistPathFor`, `labelFor`.
 - Produces:
-  - `notifierBinaryPath(): string` — absolute path to the built binary.
-  - `sourceHash(swiftSource: string): string` — sha256 hex.
-  - `needsBuild(installedHash: string | null, currentHash: string): boolean`
-  - `ensureNotifierApp(): string` — build if missing or source changed; return binary path. Idempotent. Throws with the `xcode-select --install` message if `swiftc` is absent.
-  - `prime(): void` — run `Reminder --prime` once (best-effort).
+  - `src/lib/notifier.ts`: `resolveTerminalNotifier(candidates?: string[]): string` (throws a friendly error if not found), `notifyScriptPath(): string` (absolute path to `notify/notify.js`).
+  - `src/lib/schedule.ts`: `programArgsFor(nodePath: string, scriptPath: string, id: string, text: string, recurring: boolean): string[]`, `createReminder(parsed: ParseResult, deps?: Partial<Deps>): Promise<Reminder>`, `deleteReminder(id: string, deps?: Partial<Deps>): Promise<void>`, `reconcile(now?: Date, deps?: Partial<Deps>): Promise<string[]>`.
+  - `interface Deps { writePlist; bootstrap; bootout; fireMissed; checkNotifier }` (all injectable for tests — no more `ensureApp`/`binaryPath`/priming, since `terminal-notifier` is an external stable binary, not something the extension builds).
 
-- [ ] **Step 1: Write the failing test (pure logic only)**
+- [ ] **Step 1: Write the failing test for `notifier.ts`**
 
-`tests/install.test.ts`:
+`tests/notifier.test.ts`:
 ```ts
 import { describe, it, expect } from "vitest";
-import { sourceHash, needsBuild } from "../src/lib/install";
+import { resolveTerminalNotifier, notifyScriptPath } from "../src/lib/notifier";
+import { existsSync } from "node:fs";
 
-describe("install gating (S3)", () => {
-  it("hash is stable for identical source", () => {
-    expect(sourceHash("let x = 1")).toBe(sourceHash("let x = 1"));
+describe("resolveTerminalNotifier", () => {
+  it("returns the first candidate path that exists", () => {
+    // Use a fake candidate list so the test doesn't depend on whether
+    // terminal-notifier is actually installed on the machine running it.
+    const fakeExisting = notifyScriptPath(); // any real file on disk
+    expect(resolveTerminalNotifier([fakeExisting, "/does/not/exist"])).toBe(fakeExisting);
   });
 
-  it("hash changes when source changes", () => {
-    expect(sourceHash("let x = 1")).not.toBe(sourceHash("let x = 2"));
+  it("throws a friendly, actionable error when nothing is found", () => {
+    expect(() => resolveTerminalNotifier(["/definitely/not/here"]))
+      .toThrow(/brew install terminal-notifier/);
   });
+});
 
-  it("builds when nothing is installed", () => {
-    expect(needsBuild(null, "abc")).toBe(true);
-  });
-
-  it("skips build when the installed hash matches (no cdhash churn)", () => {
-    expect(needsBuild("abc", "abc")).toBe(false);
-  });
-
-  it("rebuilds only when the source hash differs", () => {
-    expect(needsBuild("abc", "def")).toBe(true);
+describe("notifyScriptPath", () => {
+  it("resolves to the repo's notify/notify.js", () => {
+    expect(notifyScriptPath()).toMatch(/notify[\\/]notify\.js$/);
   });
 });
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `npx vitest run tests/install.test.ts`
-Expected: FAIL — cannot find module `../src/lib/install`.
+Run: `npx vitest run tests/notifier.test.ts`
+Expected: FAIL — cannot find module `../src/lib/notifier`.
 
-- [ ] **Step 3: Implement `src/lib/install.ts`**
+- [ ] **Step 3: Implement `src/lib/notifier.ts`**
 
 ```ts
-import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SUPPORT_DIR } from "./paths";
 
-const APP_DIR = join(SUPPORT_DIR, "bin");
-const APP_PATH = join(APP_DIR, "Reminder.app");
-const HASH_PATH = join(APP_DIR, "source.sha256");
+const DEFAULT_CANDIDATES = ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"];
 
-// swift/ lives next to src/ in the repo; from a built extension it is bundled in assets.
 function repoRoot(): string {
-  // src/lib/install.ts -> ../../ = repo root
+  // src/lib/notifier.ts -> ../../ = repo root
   return join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 }
-function swiftSourcePath(): string { return join(repoRoot(), "swift", "Reminder.swift"); }
-function buildScriptPath(): string { return join(repoRoot(), "swift", "build.sh"); }
 
-export function notifierBinaryPath(): string {
-  return join(APP_PATH, "Contents", "MacOS", "Reminder");
+export function notifyScriptPath(): string {
+  return join(repoRoot(), "notify", "notify.js");
 }
 
-export function sourceHash(swiftSource: string): string {
-  return createHash("sha256").update(swiftSource).digest("hex");
-}
-
-export function needsBuild(installedHash: string | null, currentHash: string): boolean {
-  return installedHash !== currentHash || !existsSync(notifierBinaryPath());
-}
-
-export function ensureNotifierApp(): string {
-  mkdirSync(APP_DIR, { recursive: true });
-  const src = readFileSync(swiftSourcePath(), "utf8");
-  const current = sourceHash(src);
-  const installed = existsSync(HASH_PATH) ? readFileSync(HASH_PATH, "utf8").trim() : null;
-
-  if (needsBuild(installed, current)) {
-    try {
-      execFileSync("bash", [buildScriptPath(), APP_DIR], { stdio: "pipe" });
-    } catch (e) {
-      const msg = (e as { stderr?: Buffer }).stderr?.toString() ?? String(e);
-      throw new Error(msg.includes("swiftc not found")
-        ? "Reminder needs the Xcode Command Line Tools. Run: xcode-select --install"
-        : `Failed to build notifier: ${msg}`);
-    }
-    writeFileSync(HASH_PATH, current, "utf8");
+export function resolveTerminalNotifier(candidates: string[] = DEFAULT_CANDIDATES): string {
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
   }
-  return notifierBinaryPath();
-}
-
-export function prime(): void {
   try {
-    execFileSync(notifierBinaryPath(), ["--prime"], { stdio: "ignore", timeout: 10000 });
-  } catch { /* best-effort; permission can also be granted at first delivery */ }
+    const found = execFileSync("which", ["terminal-notifier"], { encoding: "utf8" }).trim();
+    if (found) return found;
+  } catch { /* fall through to the hard error below */ }
+  throw new Error("terminal-notifier not found. Install with: brew install terminal-notifier");
 }
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `npx vitest run tests/install.test.ts`
-Expected: PASS (5 tests).
+Run: `npx vitest run tests/notifier.test.ts`
+Expected: PASS (3 tests).
 
-- [ ] **Step 5: Integration check — real build is idempotent**
-
-Run:
-```bash
-node --input-type=module -e "import('./src/lib/install.ts')" 2>/dev/null || \
-npx tsx -e "import { ensureNotifierApp } from './src/lib/install'; console.log(ensureNotifierApp()); console.log(ensureNotifierApp());"
-```
-Expected: prints the binary path twice; the second call does not rebuild (no delay, `source.sha256` unchanged). (If `tsx` is unavailable, verify manually via the extension in Task 9.)
-
-- [ ] **Step 6: Commit**
-
-```bash
-git add src/lib/install.ts tests/install.test.ts
-git commit -m "feat: add source-hash-gated notifier install" -m " * An ad-hoc re-sign changes the cdhash and silently voids the TCC notification
-   grant, so rebuilding on every launch would reintroduce silent failures (S3).
- * Gating the build on a hash of the Swift source rebuilds only when the source
-   actually changes, keeping the granted permission intact across updates."
-```
-
----
-
-## Task 8: Schedule orchestration + reconcile
-
-**Files:**
-- Create: `src/lib/schedule.ts`, `src/lib/reconcile.ts`
-- Test: `tests/schedule.test.ts`
-
-**Interfaces:**
-- Consumes: `parse`, `nextOccurrence`, `calendarForOneTime`, `calendarForRecurrence`, `buildPlist`, `bootstrap`, `bootout`, `mutateStore`, `removeReminder`, `readStore`, `ensureNotifierApp`, `notifierBinaryPath`, `plistPathFor`, `labelFor`.
-- Produces:
-  - `programArgsFor(binary: string, id: string, text: string, recurring: boolean, missed?: boolean): string[]`
-  - `createReminder(parsed: ParseResult, deps?: Partial<Deps>): Promise<Reminder>`
-  - `deleteReminder(id: string, deps?: Partial<Deps>): Promise<void>`
-  - `reconcile(now?: Date, deps?: Partial<Deps>): Promise<string[]>` — fires overdue one-time reminders, returns their ids.
-  - `interface Deps { writePlist; bootstrap; bootout; fireMissed; ensureApp; binaryPath }` (all injectable for tests)
-
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 5: Write the failing test for `schedule.ts`**
 
 `tests/schedule.test.ts`:
 ```ts
@@ -1376,9 +1275,8 @@ const noopDeps = () => {
       writePlist: (path: string, _xml: string) => { written.push(path); },
       bootstrap: (path: string) => { booted.push(path); },
       bootout: (id: string) => { bootedOut.push(id); },
-      fireMissed: (_id: string, text: string) => { missed.push(text); },
-      ensureApp: () => "/fake/Reminder",
-      binaryPath: () => "/fake/Reminder",
+      fireMissed: (text: string) => { missed.push(text); },
+      checkNotifier: () => { /* no-op: skip the real terminal-notifier check in tests */ },
     },
   };
 };
@@ -1386,19 +1284,19 @@ const noopDeps = () => {
 describe("programArgsFor (S2)", () => {
   it("one-time includes --oneshot --id and body after --", () => {
     const id = "11111111-1111-4111-8111-111111111111";
-    expect(programArgsFor("/b/Reminder", id, "Call mom", false))
-      .toEqual(["/b/Reminder", "--oneshot", "--id", id, "--", "Call mom"]);
+    expect(programArgsFor("/usr/bin/node", "/x/notify.js", id, "Call mom", false))
+      .toEqual(["/usr/bin/node", "/x/notify.js", "--oneshot", "--id", id, "--", "Call mom"]);
   });
 
   it("recurring has no --oneshot and body after --", () => {
     const id = "11111111-1111-4111-8111-111111111111";
-    expect(programArgsFor("/b/Reminder", id, "Take pills", true))
-      .toEqual(["/b/Reminder", "--", "Take pills"]);
+    expect(programArgsFor("/usr/bin/node", "/x/notify.js", id, "Take pills", true))
+      .toEqual(["/usr/bin/node", "/x/notify.js", "--", "Take pills"]);
   });
 });
 
 describe("createReminder", () => {
-  it("persists, writes a plist, and bootstraps", async () => {
+  it("checks the notifier, persists, writes a plist, and bootstraps", async () => {
     const h = noopDeps();
     const parsed: ParseResult = { fireAt: new Date(2026, 6, 22, 17, 0, 0), recurrence: null, text: "Call mom" };
     const r = await createReminder(parsed, h.deps);
@@ -1449,23 +1347,24 @@ describe("reconcile", () => {
 });
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 6: Run test to verify it fails**
 
 Run: `npx vitest run tests/schedule.test.ts`
 Expected: FAIL — cannot find module `../src/lib/schedule`.
 
-- [ ] **Step 3: Implement `src/lib/schedule.ts`**
+- [ ] **Step 7: Implement `src/lib/schedule.ts`**
 
 ```ts
 import { randomUUID } from "node:crypto";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, rmSync, renameSync } from "node:fs";
 import { dirname } from "node:path";
-import { plistPathFor, labelFor, LAUNCH_AGENTS_DIR } from "./paths";
+import { execFileSync } from "node:child_process";
+import { plistPathFor, labelFor, STORE_PATH } from "./paths";
 import { mutateStore, readStore, removeReminder } from "./store";
 import { withLock } from "./lock";
 import { buildPlist, calendarForOneTime, calendarForRecurrence } from "./plist";
 import { bootstrap as realBootstrap, bootout as realBootout } from "./launchctl";
-import { ensureNotifierApp, notifierBinaryPath, prime } from "./install";
+import { resolveTerminalNotifier, notifyScriptPath } from "./notifier";
 import type { Reminder } from "./types";
 import type { ParseResult } from "./parser";
 
@@ -1473,39 +1372,34 @@ export interface Deps {
   writePlist: (path: string, xml: string) => void;
   bootstrap: (path: string) => void;
   bootout: (id: string) => void;
-  fireMissed: (id: string, text: string) => void;
-  ensureApp: () => string;
-  binaryPath: () => string;
+  fireMissed: (text: string) => void;
+  checkNotifier: () => void;
 }
 
 const realDeps: Deps = {
   writePlist: (path, xml) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, xml, "utf8"); },
   bootstrap: (path) => realBootstrap(path),
   bootout: (id) => realBootout(id),
-  fireMissed: (id, text) => { /* fires via notifier; wired below */ fireMissedReal(id, text); },
-  ensureApp: () => ensureNotifierApp(),
-  binaryPath: () => notifierBinaryPath(),
+  fireMissed: (text) => {
+    execFileSync(process.execPath, [notifyScriptPath(), "--missed", "--", text], { stdio: "ignore", timeout: 10000 });
+  },
+  checkNotifier: () => { resolveTerminalNotifier(); }, // throws a friendly error if missing
 };
-
-function fireMissedReal(_id: string, text: string): void {
-  const { execFileSync } = require("node:child_process") as typeof import("node:child_process");
-  execFileSync(notifierBinaryPath(), ["--missed", "--", text], { stdio: "ignore", timeout: 10000 });
-}
 
 function merge(deps?: Partial<Deps>): Deps {
   return { ...realDeps, ...(deps ?? {}) };
 }
 
-export function programArgsFor(binary: string, id: string, text: string, recurring: boolean): string[] {
+export function programArgsFor(nodePath: string, scriptPath: string, id: string, text: string, recurring: boolean): string[] {
   // S2: user text is the final element, after the `--` sentinel — never a flag.
   return recurring
-    ? [binary, "--", text]
-    : [binary, "--oneshot", "--id", id, "--", text];
+    ? [nodePath, scriptPath, "--", text]
+    : [nodePath, scriptPath, "--oneshot", "--id", id, "--", text];
 }
 
 export async function createReminder(parsed: ParseResult, depsIn?: Partial<Deps>): Promise<Reminder> {
   const deps = merge(depsIn);
-  const binary = deps.ensureApp();
+  deps.checkNotifier(); // fail fast in the extension, not silently at fire time
   const id = randomUUID();
   const recurring = parsed.recurrence !== null;
   const reminder: Reminder = {
@@ -1519,7 +1413,7 @@ export async function createReminder(parsed: ParseResult, depsIn?: Partial<Deps>
 
   const xml = buildPlist({
     label: labelFor(id),
-    programArgs: programArgsFor(binary, id, parsed.text, recurring),
+    programArgs: programArgsFor(process.execPath, notifyScriptPath(), id, parsed.text, recurring),
     calendar: parsed.recurrence ? calendarForRecurrence(parsed.recurrence) : calendarForOneTime(parsed.fireAt),
   });
 
@@ -1532,7 +1426,7 @@ export async function createReminder(parsed: ParseResult, depsIn?: Partial<Deps>
 export async function deleteReminder(id: string, depsIn?: Partial<Deps>): Promise<void> {
   const deps = merge(depsIn);
   try { deps.bootout(id); } catch { /* agent may already be gone */ }
-  try { const { rmSync } = await import("node:fs"); rmSync(plistPathFor(id), { force: true }); } catch { /* ignore */ }
+  try { rmSync(plistPathFor(id), { force: true }); } catch { /* ignore */ }
   await removeReminder(id);
 }
 
@@ -1553,23 +1447,19 @@ export async function reconcile(now: Date = new Date(), depsIn?: Partial<Deps>):
       if (idx === -1) return; // someone else already handled it
       stillPresent = true;
       store.reminders.splice(idx, 1);
-      const { writeFileSync: wf, renameSync } = require("node:fs") as typeof import("node:fs");
-      const { STORE_PATH } = require("./paths") as typeof import("./paths");
       const tmp = `${STORE_PATH}.reconcile.tmp`;
-      wf(tmp, JSON.stringify(store, null, 2), "utf8");
+      writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
       renameSync(tmp, STORE_PATH);
     });
     if (stillPresent) {
       try { deps.bootout(r.id); } catch { /* ignore */ }
-      try { const { rmSync } = await import("node:fs"); rmSync(plistPathFor(r.id), { force: true }); } catch { /* ignore */ }
-      deps.fireMissed(r.id, r.text);
+      try { rmSync(plistPathFor(r.id), { force: true }); } catch { /* ignore */ }
+      deps.fireMissed(r.text);
       fired.push(r.id);
     }
   }
   return fired;
 }
-
-export function primePermission(): void { prime(); }
 
 function toLocalIso(d: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
@@ -1577,42 +1467,43 @@ function toLocalIso(d: Date): string {
 }
 ```
 
-- [ ] **Step 4: Create `src/lib/reconcile.ts` (re-export for a clean import surface)**
+- [ ] **Step 8: Create `src/lib/reconcile.ts` (re-export for a clean import surface)**
 
 ```ts
 export { reconcile } from "./schedule";
 ```
 
-- [ ] **Step 5: Run test to verify it passes**
+- [ ] **Step 9: Run test to verify it passes**
 
 Run: `npx vitest run tests/schedule.test.ts`
 Expected: PASS (all schedule + reconcile tests).
 
-- [ ] **Step 6: Run the full suite**
+- [ ] **Step 10: Run the full suite**
 
 Run: `npx vitest run`
 Expected: PASS — all suites green.
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 11: Commit**
 
 ```bash
-git add src/lib/schedule.ts src/lib/reconcile.ts tests/schedule.test.ts
-git commit -m "feat: add schedule orchestration and reconcile backstop" -m " * Creating a reminder must persist, write a plist, and bootstrap as one unit; the
-   injectable deps keep that flow testable without touching launchd.
+git add src/lib/notifier.ts src/lib/schedule.ts src/lib/reconcile.ts tests/notifier.test.ts tests/schedule.test.ts
+git commit -m "feat: add schedule orchestration and reconcile backstop" -m " * Creating a reminder must check terminal-notifier is installed, persist, write a
+   plist, and bootstrap as one unit; injectable deps keep that flow testable
+   without touching launchd or requiring terminal-notifier in the test environment.
  * reconcile fires reminders missed while the Mac was off, checking presence inside
    the lock so it never double-fires with the launchd wake path (§11)."
 ```
 
 ---
 
-## Task 9: "Create Reminder" command
+## Task 8: "Create Reminder" command
 
 **Files:**
 - Create: `src/create-reminder.tsx`
 - Create: `assets/command-icon.png` (simple monochrome bell, no gradient)
 
 **Interfaces:**
-- Consumes: `parse` (parser), `createReminder`, `primePermission`, `ensureNotifierApp`.
+- Consumes: `parse` (parser), `createReminder`.
 
 > UI task — validated by build + manual run (`ray develop`), not Vitest.
 
@@ -1626,8 +1517,8 @@ Place a 512×512 monochrome PNG of a Phosphor `bell` glyph (flat, single color, 
 import { Action, ActionPanel, Form, Icon, showToast, Toast, popToRoot } from "@raycast/api";
 import { useEffect, useState } from "react";
 import { parse } from "./lib/parser";
-import { createReminder, primePermission } from "./lib/schedule";
-import { ensureNotifierApp } from "./lib/install";
+import { createReminder } from "./lib/schedule";
+import { resolveTerminalNotifier } from "./lib/notifier";
 
 function describe(input: string): string {
   const r = parse(input);
@@ -1650,9 +1541,10 @@ export default function CreateReminder() {
   const [input, setInput] = useState("");
 
   useEffect(() => {
-    // Build the notifier and prime notification permission up front (S3, §10.1).
-    try { ensureNotifierApp(); primePermission(); } catch (e) {
-      showToast({ style: Toast.Style.Failure, title: "Setup failed", message: String((e as Error).message) });
+    // Fail fast with an actionable message if terminal-notifier isn't installed,
+    // rather than finding out silently when a reminder doesn't fire later (§10.1).
+    try { resolveTerminalNotifier(); } catch (e) {
+      showToast({ style: Toast.Style.Failure, title: "Setup needed", message: String((e as Error).message) });
     }
   }, []);
 
@@ -1710,15 +1602,15 @@ Expected: success toast; after ~1 minute a persistent notification "Reminder —
 
 ```bash
 git add src/create-reminder.tsx assets/command-icon.png
-git commit -m "feat: add Create Reminder command" -m " * The command primes notification permission up front so the first reminder does
-   not surface a permission prompt at fire time while the user is away.
+git commit -m "feat: add Create Reminder command" -m " * Checks terminal-notifier is installed up front so a missing dependency surfaces
+   immediately, instead of a reminder silently failing to fire later.
  * A live preview of the parsed time/recurrence makes any misread visible before
    the reminder is committed."
 ```
 
 ---
 
-## Task 10: "Reminders" list command
+## Task 9: "Reminders" list command
 
 **Files:**
 - Create: `src/reminders.tsx`
@@ -1841,19 +1733,19 @@ git commit -m "feat: add Reminders list command" -m " * Opening the list is also
 ## Self-Review (completed against SPEC.md)
 
 **Spec coverage:**
-- §4 launchd reliability model → Tasks 4–6 (plist + notifier + launchctl). ✓
+- §4 launchd reliability model → Tasks 4, 5 (plist + launchctl). ✓
 - §6 reminders.json + locking (S5) → Task 2. ✓
 - §7 LaunchAgent plists, `RunAtLoad=false` → Task 4. ✓
 - §8 recurrence patterns → Tasks 3 (parse) + 4 (calendar mapping), incl. weekdays array. ✓
-- §9 Reminder.app, TCC one-build gate (S3), `--oneshot` self-clean (S4), `--prime` → Tasks 6–7. ✓
-- §10.1 Create command + up-front prime → Task 9. ✓
-- §10.2 Reminders list + delete/edit → Task 10. ✓
-- §11 reconcile + double-fire guard → Task 8. ✓
-- §12 no gradients / Phosphor icons → Tasks 9–10. ✓
-- §13 tests (chrono, recurrence, plist snapshot + injection, lock/store, TCC manual) → Tasks 2–8. ✓
-- §15 S1–S5 → S1 Task 4, S2 Tasks 5/8/6, S3 Task 7, S4 Tasks 6/5, S5 Tasks 2/8. ✓
+- §9 notify.js + terminal-notifier resolution, `--oneshot` self-clean (S4) → Tasks 6–7. §9.0 rejected-approach record (Swift/`UNUserNotificationCenter`, `osascript`) → captured in the plan's revision note and Task 6's smoke-test rationale. ✓
+- §10.1 Create command + up-front `terminal-notifier` check → Task 8. ✓
+- §10.2 Reminders list + delete/edit → Task 9. ✓
+- §11 reconcile + double-fire guard → Task 7. ✓
+- §12 no gradients / Phosphor icons → Tasks 8–9. ✓
+- §13 tests (chrono, recurrence, plist snapshot + injection, lock/store, notify.js arg/path parity) → Tasks 2–7. ✓
+- §15 S1–S5 → S1 Task 4, S2 Tasks 5/6/7, S3 retired (no longer applicable — Task 6/7 rationale), S4 Tasks 6/5, S5 Tasks 2/7. ✓
 - §16 scale → Global Constraints (no bound enforced). ✓
 
 **Placeholder scan:** no TBD/TODO; every code step contains full code. ✓
 
-**Type consistency:** `Recurrence`/`Reminder`/`Store` (Task 1) used unchanged throughout; `Deps` (Task 8) matches its test injections; `programArgsFor`, `createReminder`, `deleteReminder`, `reconcile` signatures match their call sites in Tasks 9–10. ✓
+**Type consistency:** `Recurrence`/`Reminder`/`Store` (Task 1) used unchanged throughout; `Deps` (Task 7) matches its test injections (`checkNotifier`/`fireMissed` replacing the retired `ensureApp`/`binaryPath`); `programArgsFor`, `createReminder`, `deleteReminder`, `reconcile` signatures match their call sites in Tasks 8–9; `notify.js`'s `labelFor`/`plistPathFor` are asserted equal to `src/lib/paths.ts`'s by `tests/notify-paths.test.ts` so the intentional duplication can't silently drift. ✓
