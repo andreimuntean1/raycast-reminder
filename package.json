@@ -1,0 +1,42 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "raycast-reminder",
+  "title": "Reminder",
+  "description": "Create reminders from natural language with reliable local notifications.",
+  "icon": "command-icon.png",
+  "author": "andreimuntean",
+  "license": "MIT",
+  "commands": [
+    {
+      "name": "create-reminder",
+      "title": "Create Reminder",
+      "description": "Set a reminder in natural language.",
+      "mode": "view"
+    },
+    {
+      "name": "reminders",
+      "title": "Reminders",
+      "description": "View, edit, and delete your reminders.",
+      "mode": "view"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.80.0",
+    "chrono-node": "^2.7.7",
+    "plist": "^3.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/plist": "^3.0.5",
+    "@types/react": "^18.3.0",
+    "typescript": "^5.5.0",
+    "vitest": "^2.0.0"
+  },
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "lint": "ray lint",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  }
+}
