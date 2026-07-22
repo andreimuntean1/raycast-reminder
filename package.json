@@ -18,6 +18,16 @@
       "title": "Reminders",
       "description": "View, edit, and delete your reminders.",
       "mode": "view"
+    },
+    {
+      "name": "fire-reminder",
+      "title": "Fire Reminder",
+      "description": "Internal: invoked by launchd via deep link to deliver a reminder notification.",
+      "mode": "no-view",
+      "arguments": [
+        { "name": "id", "placeholder": "Reminder ID", "type": "text", "required": true },
+        { "name": "missed", "placeholder": "Missed", "type": "text", "required": false }
+      ]
     }
   ],
   "dependencies": {

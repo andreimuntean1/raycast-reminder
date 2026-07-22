@@ -1,9 +1,9 @@
 # raycast-reminder — Design Spec
 
-**Date:** 2026-07-22 (notifier mechanism revised same day during implementation — see §9)
+**Date:** 2026-07-22 (notifier mechanism revised twice same day during implementation — see §9)
 **Author:** Andrei Muntean
 **Status:** Approved design, in implementation
-**Scope:** Personal-use Raycast extension (not published to the store) for creating reminders from natural language with reliable local macOS notifications.
+**Scope:** Personal-use Raycast extension (not published to the store), targeting **Raycast 2.0 Beta** primarily, for creating reminders from natural language with reliable local macOS notifications.
 
 ---
 
@@ -37,10 +37,12 @@ Scheduling substrate is macOS `launchd` (the OS-native scheduler), replacing Ray
 
 | Situation at fire time | Behavior |
 |---|---|
-| Mac awake | Fires at exact wall-clock time. |
+| Mac awake, Raycast running | Fires at exact wall-clock time; notification delivered. |
 | Mac asleep | Runs on wake; multiple missed intervals coalesce into one. |
-| Raycast quit | Irrelevant — launchd is independent of Raycast. |
-| Mac powered **off** | Missed until next scheduled occurrence. **Accepted tradeoff** of Mac-only, mitigated by the reconcile backstop (§9). |
+| Raycast **quit** | **Required to be running** — see §9.0's empirical finding: a process `launchd` spawns directly cannot itself post a visible notification on this machine, at all, regardless of tool. Delivery must be mediated by Raycast (already a legitimate, running, foreground-capable app), so `launchd`'s job is `open`-ing a Raycast deep link, not displaying the notification itself. Whether `open` auto-launches Raycast from fully quit and still delivers has **not been empirically verified** — treat "Raycast running" as a soft requirement in practice (it is normally kept resident) rather than a proven-safe path. |
+| Mac powered **off** | Missed until next scheduled occurrence. **Accepted tradeoff** of Mac-only, mitigated by the reconcile backstop (§11). |
+
+This is a materially different reliability posture than originally designed (§9.0/§9.1 record why: `launchd` cannot be the direct notification-poster on this machine, so it must delegate to an already-running app instead of being fully self-contained).
 
 DST-safe: `StartCalendarInterval` uses local wall-clock time, so a recurring "8am" stays 8am across DST changes.
 
@@ -48,26 +50,29 @@ DST-safe: `StartCalendarInterval` uses local wall-clock time, so a recurring "8a
 
 Four components:
 
-1. **Raycast extension (TypeScript)** — parses natural language, writes the index, generates and loads LaunchAgents, renders the management UI.
-2. **`reminders.json`** — plain-file source of truth, shared between the extension and the external launchd job.
-3. **LaunchAgent plists** — one per reminder; launchd fires them at the exact time.
-4. **Notify script + `terminal-notifier`** — a small Node script launchd invokes, which displays the notification via the `terminal-notifier` CLI and self-cleans one-time reminders. (Originally designed as a compiled Swift `.app` around `UNUserNotificationCenter`; abandoned during implementation — see §9.)
+1. **Raycast extension (TypeScript)** — parses natural language, writes the index, generates and loads LaunchAgents, renders the management UI, and includes an internal no-view command (`fire-reminder`) that performs delivery.
+2. **`reminders.json`** — plain-file source of truth, read by both the interactive commands and the internal `fire-reminder` command (all of which run inside the same Raycast-hosted extension process).
+3. **LaunchAgent plists** — one per reminder; `launchd` fires them at the exact time. Each one's only job is `open`-ing a Raycast deep link — it carries no user text and no notification-delivery logic itself.
+4. **`terminal-notifier`** — invoked by the `fire-reminder` command (running inside Raycast, not spawned directly by `launchd`) to display the notification.
 
 ```
 Create Reminder (Raycast)
   └─ chrono-node + recurrence parser → {fireAt, recurrence}
   └─ write entry → reminders.json
   └─ generate plist → ~/Library/LaunchAgents/<label>.plist
+       ProgramArguments: ["/usr/bin/open", "raycast-x://extensions/.../fire-reminder?arguments={\"id\":\"<uuid>\"}"]
   └─ launchctl bootstrap
 
   ...time passes...
 
 launchd fires <label>.plist
-  └─ exec node notify.js --title … --body … [--oneshot --id X]
-        └─ terminal-notifier: persistent alert + sound
-        └─ if --oneshot: launchctl bootout own label
-                         rm own plist
-                         splice entry out of reminders.json
+  └─ exec /usr/bin/open raycast-x://…/fire-reminder?arguments=…   (only a UUID id travels through the plist/URL)
+        └─ Raycast (already running, foreground-legitimate) executes the fire-reminder command
+              └─ look up the reminder by id in reminders.json
+              └─ terminal-notifier: persistent alert + sound
+              └─ if one-time: launchctl bootout own label
+                              rm own plist
+                              remove entry from reminders.json
 ```
 
 ## 6. Component: `reminders.json` (source of truth)
@@ -100,9 +105,9 @@ launchd fires <label>.plist
 - One plist per reminder. Location: `~/Library/LaunchAgents/`.
 - Label: `dev.andreimuntean.raycastreminder.<id>`.
 - Loaded with `launchctl bootstrap gui/$UID <plist>`; removed with `launchctl bootout gui/$UID/<label>`.
-- `ProgramArguments` invokes the resolved Node binary on the notify script, with (one-time only) `--oneshot --id <id>` and the reminder text after a `--` separator.
+- `ProgramArguments` is `["/usr/bin/open", "<deep link URL>"]` — see §9.1. The reminder's user-supplied text **never appears in the plist at all**; only a UUID id travels through the URL, looked up against `reminders.json` at fire time by the `fire-reminder` command.
 
-**Plist generation is security-critical (see §15).** The plist is produced by a real plist serializer (`plist` npm package or `plutil`/`PlistBuddy`), **never** by string templating, so that user-supplied `text` cannot inject launchd keys. User text is placed only in `ProgramArguments` array elements (data, never markup) — and passed after a `--` separator so it can never be parsed as a flag. `launchctl` is invoked via arg-array exec (`execFile`/`spawn`), never a shell string.
+**Plist generation is security-critical (see §15).** The plist is produced by a real plist serializer (`plist` npm package or `plutil`/`PlistBuddy`), **never** by string templating. Since `ProgramArguments` now contains only two fixed-shape strings (`/usr/bin/open` and a URL built from constant extension identifiers plus a UUID-validated id), the injection surface this originally guarded against is largely eliminated — the rule is kept as a hard practice regardless, since it costs nothing and removes any temptation to string-template a future field. `launchctl` is invoked via arg-array exec (`execFile`/`spawn`), never a shell string.
 
 **One-time** — full calendar spec, fires once, self-cleans:
 
@@ -152,65 +157,74 @@ Supported natural-language patterns and their mapping:
 
 Anything the recurrence parser does not recognize is treated as a one-time reminder (chrono-node result), and the Create UI shows the interpreted result for confirmation before commit, so misreads are visible.
 
-## 9. Component: notify script + `terminal-notifier`
+## 9. Component: `fire-reminder` command + `terminal-notifier`
 
-### 9.0 Rejected approach: compiled Swift `.app` around `UNUserNotificationCenter`
+### 9.0 Rejected approaches (in the order tried)
 
-The original design (below, struck through in spirit but kept for the record) called for a minimal Swift `.app` bundle using `UNUserNotificationCenter`. **This was built and empirically tested against a real `launchd` GUI-domain agent during implementation, and found fundamentally broken**, not merely buggy:
+Three approaches were built and empirically tested — against a **real `launchd` GUI-domain agent** each time, not a direct shell invocation, since the two behave differently on this machine — before arriving at the design in §9.1.
 
-- `requestAuthorization` returned `granted: false` with `UNErrorCodeNotificationsNotAllowed` — **no system permission prompt ever appeared**, regardless of ad-hoc signing, explicit `lsregister` registration, or installing the bundle under `~/Applications` instead of a temp/support directory. None of these variables changed the outcome.
-- This matches a root cause an Apple DTS engineer gave on the [Apple Developer Forums](https://developer.apple.com/forums/thread/804854) for the identical scenario ("posting a local notification from a launch agent"): notification authorization requires the requesting process to be running in an interactive, foreground-capable app context. A process `launchd` spawns fresh for each firing — regardless of how it's bundled or signed — never has that context, so the OS auto-denies without prompting.
-- Apple's own recommendation there is either the legacy `CFUserNotification` API (a non-Notification-Center modal alert, "quite unpleasant" from Swift) or splitting the design into a permanently-running, already-authorized user-level component that a launchd job merely signals — a persistent-process architecture this project explicitly wants to avoid for a personal-use tool.
-- `osascript display notification` was also tested under the identical real-launchd-agent conditions as a candidate replacement: it exited cleanly with no error (its normal success signature), but the notification **did not visibly appear** — a silent failure, which is worse than a loud one and exactly the invisible-failure mode this project exists to eliminate.
-- `terminal-notifier` was tested under the same conditions and **did deliver visibly**, confirmed by the user. It is adopted as the notifier.
+**1. Compiled Swift `.app` around `UNUserNotificationCenter`.**
+`requestAuthorization` returned `granted: false` with `UNErrorCodeNotificationsNotAllowed` — **no system permission prompt ever appeared**, regardless of ad-hoc signing, explicit `lsregister` registration, or installing the bundle under `~/Applications` instead of a temp/support directory. This matches a root cause an Apple DTS engineer gave on the [Apple Developer Forums](https://developer.apple.com/forums/thread/804854) for the identical scenario ("posting a local notification from a launch agent"): notification authorization requires the requesting process to be running in an interactive, foreground-capable app context, which a process `launchd` spawns fresh never has.
 
-This is a deliberate departure from the "zero runtime dependencies" goal in the original design: a Homebrew-installed `terminal-notifier` binary is now a hard requirement. That tradeoff is accepted because the alternative (the Swift/`UNUserNotificationCenter` approach) does not work at all for this architecture, at any implementation quality.
+**2. A standalone Node script (`notify.js`) invoking `terminal-notifier` directly, launched by `launchd`.**
+This was the second design (briefly implemented and unit-tested) and it also failed — but the failure mode was more surprising and took considerably more empirical isolation to pin down, because `terminal-notifier` itself is **not** gated by the `UNUserNotificationCenter` authorization API that broke approach 1:
+
+- `osascript display notification` was tried first as a lighter-weight alternative to Swift: it exited cleanly with no error (its normal success signature) under a real `launchd` agent, but the notification **did not visibly appear** — a silent failure.
+- `terminal-notifier` was tried next and, in an initial isolated test, **did** deliver visibly. Building the full `notify.js` design around it, subsequent tests under a real `launchd` agent silently failed to display anything — across every invocation variant tried (direct `ProgramArguments`, wrapped through `node`'s `execFileSync`, wrapped through a `bash` script using `exec` for process-image replacement), and this held true both with the Bash tool's sandbox enabled and explicitly disabled, and before and after restarting the Notification Center agent (`killall NotificationCenter`).
+- The eventual root cause: `terminal-notifier`'s **Notification Center entry had been silently toggled off** in System Settings at some point during testing (found once the user checked System Settings directly and discovered it wasn't even listed). Even after re-enabling it, delivery for `launchd`-spawned invocations remained unreliable — some earlier queued notifications eventually surfaced minutes late, but a freshly fired one, checked after 60+ seconds, never appeared even in Notification Center's history.
+- **Isolating test:** the same exact command, run by the user directly in their own Terminal.app (an interactive, foreground app), delivered instantly and reliably every time. The identical command, loaded and fired via `launchctl bootstrap`/`kickstart` (regardless of what — if anything — wrapped it), did not. This generalizes Apple's DTS explanation beyond `UNUserNotificationCenter` specifically: **on this machine, a process `launchd` spawns directly appears unable to reliably post a visible notification through any tool tested**, not just Apple's own notification API.
+
+**3. Raycast itself as the notification poster, `launchd` only opening a deep link.**
+Since Raycast is already a legitimate, running, foreground-capable app (analogous to Terminal.app in the isolating test above), the fix is to never have `launchd` spawn the notifying process at all — instead, `launchd`'s `ProgramArguments` is `["/usr/bin/open", "<raycast deep link>"]`, and the actual `terminal-notifier` call happens inside a Raycast command that the deep link triggers. Tested repeatedly under a real `launchd` agent, including three consecutive unsupervised fires with no user interaction on the last one: **delivered visibly and reliably every time.** This is the design adopted in §9.1.
+
+This is a deliberate departure from the "zero runtime dependencies" and "launchd is fully self-contained, independent of Raycast" goals in the original design: `terminal-notifier` (Homebrew) is a hard dependency, and **Raycast itself must be running** for delivery to work (§4). Both tradeoffs are accepted because every simpler alternative tried does not work at all on this machine, at any implementation quality.
 
 ### 9.1 Design
 
-- **Dependency:** `terminal-notifier` (Homebrew: `brew install terminal-notifier`). Its absolute path is resolved once (checking common Homebrew prefixes, falling back to `which`) and hard-errors with the install instruction if not found — no silent fallback to a weaker notifier.
-- **Fire script:** a plain Node script (`notify.js`, CommonJS, no build step) written into the extension's support directory. `launchd` invokes it as `<node> <notify.js> [--oneshot --id <uuid>] [--missed] -- <text>`, where `<node>` is the absolute Node binary path resolved via `process.execPath` at the time the reminder is created (documented dependency: Node must remain installed at that path for reminders to keep firing — reasonable for a personal dev-machine tool that already requires Node to build the extension itself).
-- **Delivery:** the script shells out to `terminal-notifier` via arg-array exec (S2) — `-title "Reminder"` (or `"Reminder (missed)"`), `-message <text>`, `-sound default`. `launchd` is the scheduler; the script only displays "now."
-- **No priming step required.** Unlike the abandoned `UNUserNotificationCenter` design, `terminal-notifier` delivered successfully on its very first-ever invocation on a clean machine, spawned cold by a real `launchd` GUI-domain agent — no foreground priming call was needed empirically. (If a first-run permission prompt is ever observed in practice, it is a one-time, visible hiccup — not the silent, permanent denial the Swift approach produced.)
-- **`--oneshot` self-clean:** after delivering, the script reuses the same TypeScript store/lock/launchctl modules the extension itself uses (§6, §7) — `removeReminder(id)`, `bootout(id)`, and removing its own plist — rather than re-implementing that protocol in a second language. This eliminates the dual-implementation risk the Swift design had (the self-clean logic existed once in TypeScript and once in Swift, and had to stay in lockstep). The plist path and label are still **derived from the validated `--id` argument** (§15 S4), never read as a free-form path from `reminders.json`.
-- **Argument handling:** everything after `--` is treated as literal data (S2); `--id` is validated against the UUID pattern before it is used to build any path.
-
-CLI:
-
-```
-node notify.js [--oneshot --id <uuid>] [--missed] -- Call mom
-```
+- **Dependency:** `terminal-notifier` (Homebrew: `brew install terminal-notifier`). Resolved once via `src/lib/notifier.ts` (checking common Homebrew prefixes, falling back to `which`); hard-errors with the install instruction if not found.
+- **Deep link target:** Raycast 2.0 Beta's dedicated URL scheme, `raycast-x://` (distinct from stable Raycast v1's `raycast://`; both were confirmed registered on this machine via each app's `CFBundleURLTypes`, and only the Beta scheme was used for the final validated test — see §17 for the GA-rename risk this carries). Format: `raycast-x://extensions/andreimuntean/raycast-reminder/fire-reminder?arguments=<url-encoded JSON>`, where the JSON is `{"id": "<uuid>"}` (and `{"id": "<uuid>", "missed": "1"}` for the reconcile backstop's late-fire path).
+- **`fire-reminder` command** (`mode: "no-view"`, declared `arguments`: `id` required, `missed` optional): looks up the reminder by `id` in `reminders.json`, calls `terminal-notifier` via arg-array exec (S2) — `-title "Reminder"` (or `"Reminder (missed)"`), `-message <reminder.text>`, `-sound default` — then, if the looked-up reminder is one-time (`recurrence === null`), self-cleans: `launchctl bootout` its own label, remove its own plist, remove its entry from `reminders.json` (under the §6 lock). Because this command runs **inside** the same Raycast-hosted extension process, it imports the extension's own `src/lib` modules directly (`store`, `lock`, `paths`, `launchctl`) — there is no second implementation of the self-clean protocol in another language or a standalone script to keep in sync, unlike the abandoned `notify.js` design.
+- **User text never enters the plist or the deep-link URL** beyond the id lookup — only a UUID travels through `launchd`'s `ProgramArguments` and the URL. This narrows the injection surface addressed by S1/S2 to essentially nothing on that path, though the rules remain in force as a hard practice (§7).
+- **One-time first-use permission:** the very first time `fire-reminder` is triggered via deep link, Raycast Beta showed an approval prompt that did **not** proactively surface itself (the user had to open Raycast Beta manually to see it); once approved with "Always Allow," subsequent triggers — including unsupervised ones with no user interaction — fired silently and reliably. This is a one-time setup step, not a per-fire prompt.
+- **No priming call needed** beyond that one manual first-approval — there is no equivalent of the abandoned Swift design's up-front `--prime` step, since the approval is tied to Raycast's own deep-link/command-execution permission model, not to notification authorization.
 
 ## 10. Component: Raycast extension (TypeScript)
 
-Two commands.
+Three commands.
 
 ### 10.1 Create Reminder (`view`)
 - Single natural-language text field (primary), matching the old extension's feel — minimalist, no gradients, Phosphor icons.
 - Parse with `chrono-node` for absolute/relative times ("in 20 minutes", "tomorrow 9am", "at 5pm"); custom recurrence parser for the §8 phrases.
 - Show the **interpreted result** ("Fires 22 Jul 2026, 17:00" / "Every Monday at 09:00") for confirmation before commit.
-- On submit: generate id → write index entry (under §6 lock) → generate plist (serializer, §7) → `launchctl bootstrap` (arg-array exec) → success toast.
-- Before first use, verifies `terminal-notifier` is installed (§9), hard-erroring with the `brew install terminal-notifier` instruction if not. No priming call is needed — see §9.1.
+- On submit: generate id → write index entry (under §6 lock) → build the `raycast-x://` deep link for that id → generate plist with `ProgramArguments = ["/usr/bin/open", <deep link>]` (serializer, §7) → `launchctl bootstrap` (arg-array exec) → success toast.
+- Before first use, verifies `terminal-notifier` is installed (§9), hard-erroring with the `brew install terminal-notifier` instruction if not.
 
-### 10.2 Reminders (`view`, list)
+### 10.2 Fire Reminder (`no-view`, internal)
+- Not user-facing — invoked only by `launchd` via the deep link built in §10.1. Declared `arguments`: `id` (required), `missed` (optional).
+- Looks up the reminder by `id` in `reminders.json`, delivers via `terminal-notifier`, and — for one-time reminders only — self-cleans (§9.1).
+- Requires a one-time manual "Always Allow" grant in Raycast the first time it is triggered (§9.1) — not something the extension can do programmatically; documented in the README as a required setup step.
+
+### 10.3 Reminders (`view`, list)
 - Reads `reminders.json`, shows upcoming sorted by next `fireAt`, Phosphor icons per kind (one-time vs recurring).
 - Actions: **Delete** (`bootout` + `rm` plist + splice index), **Edit** (delete-and-recreate through the Create flow prefilled).
 - Empty state with minimalist copy.
+- Also runs the reconcile backstop (§11) on open.
 
-### 10.3 Shared lib
+### 10.4 Shared lib
 - `parser.ts` — NL → `{fireAt, recurrence}`.
 - `plist.ts` — rule → plist XML string.
 - `store.ts` — atomic read/write of `reminders.json`.
 - `launchctl.ts` — bootstrap / bootout wrappers.
-- `notifier.ts` — resolve the `terminal-notifier` binary path (hard-error if missing); write the `notify.js` fire script into the support directory.
+- `notifier.ts` — resolve the `terminal-notifier` binary path (hard-error if missing).
+- `deeplink.ts` — build the `raycast-x://extensions/andreimuntean/raycast-reminder/fire-reminder?arguments=…` URL for a given id (and optional `missed` flag).
 - `lock.ts` — `flock`-based exclusive lock wrapping every `store.ts` read-modify-write (§6).
 
 ## 11. Safety backstop (reconcile-on-open)
 
 Non-critical mitigation for the Mac-off gap, without relying on Raycast background refresh for the primary path:
 
-- On extension launch, scan `reminders.json` for one-time entries whose `fireAt` is in the past but still present (never fired because the Mac was off).
-- Fire each late via `terminal-notifier` marked "missed," then clean up.
+- On extension launch (`Reminders` list, §10.3), scan `reminders.json` for one-time entries whose `fireAt` is in the past but still present (never fired because the Mac was off).
+- Fire each late directly — this code runs inside the same Raycast-hosted process as every other command, so it calls `terminal-notifier` (marked "missed") and cleans up using the same `src/lib` modules directly, with no need to go through the deep-link mechanism at all (that indirection exists only to escape `launchd`'s direct-spawn limitation; reconcile is never spawned by `launchd`).
 - **Double-fire guard:** reconcile and the launchd coalesce-on-wake path can both target the same overdue one-time reminder. Both perform a check-then-act (is the entry still present?) **inside the §6 lock**, so exactly one fires and cleans up; the loser sees the entry already gone and no-ops.
 - This is a backstop only; the launchd path remains the reliable primary.
 
@@ -225,14 +239,16 @@ Non-critical mitigation for the Mac-off gap, without relying on Raycast backgrou
   - `chrono` → `fireAt` mapping across relative/absolute phrases.
   - recurrence-phrase → recurrence-rule mapping (each §8 pattern + unrecognized → one-time fallback).
   - rule → plist generation (snapshot tests, including the weekdays array case and `RunAtLoad=false`).
-  - **Injection tests (§15):** reminder text containing `</string>`, `&`, `<key>`, `]]>`, backticks, `; rm -rf ~`, leading `--oneshot`, embedded newlines/quotes → resulting plist parses to the intended `ProgramArguments` and no extra keys; `plutil -lint` passes; text is never interpreted as a flag.
+  - **Injection tests (§15):** reminder id/URL construction rejects non-UUID input; plist generation snapshot-tested for the fixed `open`+URL `ProgramArguments` shape.
   - lock/store: concurrent delete + splice under `flock` → no lost update; splice-by-id round-trip.
+  - `deeplink.ts`: URL-encoding round-trip for the `arguments` JSON payload.
 - **Manual:**
-  - `notify.js` delivers a persistent alert with sound via `terminal-notifier`, fired from a real `launchd` GUI-domain agent (not just invoked directly from a shell — the two behave differently for notification delivery, per §9.0).
+  - `fire-reminder` delivers a persistent alert with sound via `terminal-notifier`, triggered end-to-end via `launchd` → `open` → Raycast deep link, from a real `launchd` GUI-domain agent (not just invoked directly from a shell — the two behave very differently on this machine, per §9.0). Verified working across three consecutive fires, the last fully unsupervised.
   - One-shot self-clean removes plist + index entry after firing.
   - Recurring repeats and does not self-clean.
   - Sleep/wake: reminder scheduled during sleep fires on wake.
   - Reconcile-on-open fires an overdue one-time reminder (and does not double-fire with launchd wake).
+  - First-ever `fire-reminder` trigger surfaces Raycast's one-time approval prompt; confirm "Always Allow" makes subsequent fires silent (§9.1).
 
 ## 14. File layout (planned)
 
@@ -241,31 +257,31 @@ raycast-reminder/
 ├── package.json                 # Raycast manifest + deps (chrono-node)
 ├── SPEC.md
 ├── assets/                      # Phosphor icons
-├── notify/
-│   └── notify.js                # fire script invoked by launchd (§9)
 ├── src/
 │   ├── create-reminder.tsx
 │   ├── reminders.tsx
+│   ├── fire-reminder.ts         # no-view command; internal, invoked via deep link (§9, §10.2)
 │   └── lib/
 │       ├── parser.ts
 │       ├── plist.ts
 │       ├── store.ts
 │       ├── lock.ts
 │       ├── launchctl.ts
-│       └── notifier.ts
+│       ├── notifier.ts
+│       └── deeplink.ts
 └── tests/
 ```
 
 ## 15. Security & Robustness (threat model)
 
-Reminder `text` is untrusted input that flows into a persisted plist, a launchd job, exec calls, and a shared JSON file. Consolidated rules — each also referenced from its component section:
+Reminder `text` is untrusted input. With the §9.1 design, it flows only into `reminders.json` and a `terminal-notifier` argument list, both resolved inside the `fire-reminder` command — it never reaches the plist, `launchd`, or a shell. Consolidated rules — each also referenced from its component section:
 
 | # | Risk | Rule |
 |---|---|---|
-| S1 | **plist / launchd-key injection** — text like `</string>…<key>ProgramArguments</key>…` injects arbitrary keys → arbitrary code at scheduled time. | Generate the plist with a plist serializer (`plist` npm / `plutil`), never string templating. User text lives only as `ProgramArguments` array data. Validate output with `plutil -lint`. (§7) |
-| S2 | **Argument / shell injection** — `; rm -rf ~`, quotes, or leading `--flag` in text. | All exec via arg-array (`execFile`/`spawn`), never a shell string. User text passed after `--`, never in flag position. (§7, §9) |
+| S1 | *(narrowed)* Originally: plist / launchd-key injection via reminder text. Now largely moot — the plist's `ProgramArguments` contains only `/usr/bin/open` and a URL built from constant identifiers plus a UUID id; reminder text never enters it. The plist is still generated with a serializer (`plist` npm), never string templating, as a hard practice. (§7) |
+| S2 | **Argument / shell injection** — via the reminder id or the `terminal-notifier` call. | All exec via arg-array (`execFile`/`spawn`), never a shell string. The deep-link id is UUID-validated before use; reminder text reaches `terminal-notifier` only as an array element (`-message <text>`), never shell-interpolated. (§9) |
 | S3 | *(retired)* Originally: TCC permission loss on rebuild of a compiled Swift helper. Moot — `terminal-notifier` is an external, stable Homebrew binary; the extension never builds or signs anything. See §9.0 for why the Swift approach was abandoned. | — |
-| S4 | **Arbitrary-path delete** — `notify.js` `rm`s a path taken from the (writable) index. | The script derives plist path/label from a UUID-validated `--id`, never from a free-form JSON field. (§9) |
+| S4 | **Arbitrary-path delete** — `fire-reminder` self-clean `rm`s a path taken from the (writable) index. | Derives plist path/label from the UUID-validated `id` argument, never from a free-form JSON field. (§9) |
 | S5 | **Lost updates / double-fire** — concurrent read-modify-write on `reminders.json`. | Exclusive `flock` around every mutation; check-then-act inside the lock. (§6, §11) |
 
 Trust boundary note: all components run as the same local user, so this is integrity/robustness hardening (a malformed or self-inflicted reminder must not corrupt state or execute unintended code), not a privilege boundary.
@@ -276,7 +292,9 @@ One plist + one loaded launchd job per reminder. Sized for personal use (order t
 
 ## 17. Open considerations (resolved defaults)
 
-- **Notifier identity:** notifications appear under `terminal-notifier`'s own bundled app identity (stable across our updates, since we never rebuild it).
+- **Target Raycast channel:** Raycast 2.0 Beta (bundle id `com.raycast-x.macos`, URL scheme `raycast-x://`), per explicit user requirement. Stable Raycast v1 (`com.raycast.macos`, `raycast://`) was used for the earlier proof-of-concept deep-link test and is not the primary target.
+- **GA rename risk:** Beta apps commonly drop the "beta"/"x" qualifier at general availability — bundle id and URL scheme may change when Raycast 2.0 exits beta, silently breaking every already-scheduled plist's deep link. No mitigation beyond documenting the risk; revisit when 2.0 ships.
 - **`terminal-notifier` missing:** hard-error with `brew install terminal-notifier` guidance rather than silent fallback.
-- **Node binary path:** resolved via `process.execPath` at reminder-creation time and baked into each plist; requires Node to remain installed at that path (acceptable for a personal dev-machine tool).
+- **First-run deep-link approval:** a manual, one-time "Always Allow" grant in Raycast is required and cannot be scripted; documented as a setup step (§10.2).
+- **`open` auto-launch from fully-quit Raycast:** not empirically verified (§4) — treated as an open risk, not a proven-safe path.
 - **Timezone:** local time only (Mac-only scope).
