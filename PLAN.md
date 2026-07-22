@@ -4,24 +4,25 @@
 
 **Goal:** A personal-use Raycast extension that creates one-time and recurring reminders from natural language and fires reliable, persistent local macOS notifications via `launchd`.
 
-**Architecture:** The Raycast extension (TypeScript) parses natural language into a fire time + optional recurrence rule, persists it to a lock-guarded JSON file, and generates one `launchd` LaunchAgent per reminder. At the scheduled wall-clock time `launchd` invokes a small Node fire script (`notify.js`) that displays the notification via the `terminal-notifier` CLI and, for one-time reminders, self-cleans by reusing the extension's own store/lock/launchctl modules. All user text is treated as untrusted and never reaches a shell or a string-templated plist.
+**Architecture:** The Raycast extension (TypeScript, targeting **Raycast 2.0 Beta**) parses natural language into a fire time + optional recurrence rule, persists it to a lock-guarded JSON file, and generates one `launchd` LaunchAgent per reminder. At the scheduled wall-clock time `launchd` runs `/usr/bin/open` on a `raycast-x://` deep link — nothing else; `launchd` never spawns the notifier itself. The deep link triggers an internal `fire-reminder` command running inside Raycast's own process, which looks up the reminder by id, delivers via the `terminal-notifier` CLI, and — for one-time reminders — self-cleans using the extension's own store/lock/launchctl modules directly. All user text is treated as untrusted; it never reaches the plist or a shell, only a UUID id does.
 
-> **Revision note:** the original design used a compiled Swift `.app` around `UNUserNotificationCenter`. That was built and empirically tested against a real `launchd` GUI-domain agent during implementation and found fundamentally broken — `requestAuthorization` silently auto-denies with no system prompt for any process `launchd` spawns fresh, regardless of signing or bundle registration (matches a root cause an Apple DTS engineer gave for the identical scenario on the [Apple Developer Forums](https://developer.apple.com/forums/thread/804854)). `osascript display notification` was tested next and also failed silently (exited clean, nothing appeared on screen). `terminal-notifier` was tested last and delivered visibly under the same real-launchd conditions, confirmed by the user. See `SPEC.md` §9.0 for the full account. Tasks 1–5 below are unaffected; Tasks 6–10 reflect the revised design.
+> **Revision note (two rounds):** the original design used a compiled Swift `.app` around `UNUserNotificationCenter` — built and empirically tested against a real `launchd` GUI-domain agent, and found fundamentally broken: `requestAuthorization` silently auto-denies with no system prompt for any process `launchd` spawns fresh (matches a root cause an Apple DTS engineer gave for the identical scenario on the [Apple Developer Forums](https://developer.apple.com/forums/thread/804854)). The second design — a standalone Node script (`notify.js`) invoking `terminal-notifier` directly, still spawned by `launchd` — was also built, unit-tested, and then found to fail identically under a real `launchd` agent, across every invocation variant tried (direct, wrapped through `node`, wrapped through `bash exec`), both sandboxed and unsandboxed. The isolating test: the identical `terminal-notifier` command, run by the user directly in Terminal.app, worked instantly every time; the same command loaded via `launchctl bootstrap`/`kickstart` did not. This generalizes the Apple DTS finding beyond `UNUserNotificationCenter` — on this machine, **no process `launchd` spawns directly can reliably post a visible notification**, regardless of tool. The final design routes delivery through Raycast itself (already running, foreground-legitimate, analogous to Terminal.app in the isolating test) instead of ever having `launchd` spawn the notifying process — confirmed reliable across repeated fires, including a fully unsupervised one. See `SPEC.md` §9.0 for the full account. Tasks 1–5 below are unaffected; Tasks 6–9 reflect this final design.
 
-**Tech Stack:** TypeScript, `@raycast/api`, `chrono-node` (NL time parsing), `plist` (safe plist serialization), Vitest (tests), `terminal-notifier` (Homebrew, notification delivery), `launchd`/`launchctl`.
+**Tech Stack:** TypeScript, `@raycast/api` (Raycast 2.0 Beta-compatible — requires the `@raycast/api@latest` CLI and Node ≥22.22.2 to develop against the Beta app, distinct from the pinned runtime dependency version), `chrono-node` (NL time parsing), `plist` (safe plist serialization), Vitest (tests), `terminal-notifier` (Homebrew, notification delivery), `launchd`/`launchctl`.
 
 ## Global Constraints
 
 Copied verbatim from `SPEC.md`. Every task's requirements implicitly include this section.
 
-- Delivery target is **Mac-only, local**. No network, accounts, or cloud. (§3)
+- Delivery target is **Mac-only, local**, mediated by Raycast (must be running — §4). No network, accounts, or cloud. (§3, §4)
 - **No gradients anywhere.** Clean, minimalist, modern UI. Phosphor icons throughout. (§2, §12)
+- Targets **Raycast 2.0 Beta** (`raycast-x://` deep-link scheme, bundle id `com.raycast-x.macos`). (§9.1, §17)
 - `terminal-notifier` (Homebrew) is a hard runtime dependency for notification delivery; hard-error with install instructions if missing. (§9, §17)
 - LaunchAgent label format is `dev.andreimuntean.raycastreminder.<id>` where `<id>` is a UUID. (§7)
 - Store path: `~/Library/Application Support/raycast-reminder/reminders.json`. (§6)
-- **S1** — Plists are produced by a plist serializer, never string templating; validated with `plutil -lint`. (§15)
-- **S2** — All process execution uses arg-array exec (`execFile`/`spawn`), never a shell string. User text passes only as data, after a `--` separator, never in flag position. (§15)
-- **S4** — The fire script derives every path it deletes from a UUID-validated `--id`, never from a free-form JSON field. (§15)
+- **S1** — Plists are produced by a plist serializer, never string templating; `ProgramArguments` contains only `/usr/bin/open` and a deep-link URL built from constant identifiers plus a UUID id — reminder text never enters it. (§15)
+- **S2** — All process execution uses arg-array exec (`execFile`/`spawn`), never a shell string. The deep-link id is UUID-validated before use; reminder text reaches `terminal-notifier` only as an array element. (§15)
+- **S4** — `fire-reminder`'s self-clean derives every path it deletes from the UUID-validated `id` argument, never from a free-form JSON field. (§15)
 - **S5** — Every read-modify-write of `reminders.json` is guarded by an exclusive cross-process lock; act only after re-checking state inside the lock. (§6, §11, §15)
 - `RunAtLoad` is always `false` — a reminder must never fire merely because the agent reloaded at boot. (§7)
 - Recurrence is limited to: daily, weekly (single weekday), weekdays (Mon–Fri), monthly (day-of-month), hourly. Anything else falls back to a one-time reminder. (§8)
@@ -35,7 +36,7 @@ Copied verbatim from `SPEC.md`. Every task's requirements implicitly include thi
 
 | File | Responsibility |
 |---|---|
-| `package.json` | Raycast manifest (two commands), deps, scripts. |
+| `package.json` | Raycast manifest (three commands), deps, scripts. |
 | `tsconfig.json`, `vitest.config.ts` | TypeScript + test config. |
 | `src/lib/types.ts` | Shared types: `Reminder`, `Recurrence`, `Store`. |
 | `src/lib/paths.ts` | All filesystem paths + label/plist-path derivation from id. |
@@ -44,15 +45,16 @@ Copied verbatim from `SPEC.md`. Every task's requirements implicitly include thi
 | `src/lib/parser.ts` | NL → `{ fireAt, recurrence, text }`. |
 | `src/lib/plist.ts` | Recurrence/one-time → calendar dict; safe plist string. |
 | `src/lib/launchctl.ts` | `bootstrap` / `bootout` wrappers (arg-array exec). |
-| `src/lib/notifier.ts` | Resolve `terminal-notifier` binary path (hard-error if missing); write `notify.js`. |
-| `notify/notify.js` | Fire script `launchd` invokes: deliver via `terminal-notifier`, `--oneshot` self-clean. |
+| `src/lib/notifier.ts` | Resolve `terminal-notifier` binary path (hard-error if missing). |
+| `src/lib/deeplink.ts` | Build the `raycast-x://…/fire-reminder?arguments=…` URL for an id. |
+| `src/fire-reminder.ts` | No-view command `launchd` triggers via deep link: look up reminder, deliver, self-clean. |
 | `src/lib/reconcile.ts` | Fire overdue one-time reminders on open; double-fire guard. |
 | `src/lib/schedule.ts` | Orchestration: create / delete a reminder end-to-end. |
 | `src/create-reminder.tsx` | "Create Reminder" command (NL field + confirmation). |
 | `src/reminders.tsx` | "Reminders" list command (view / delete / edit). |
 | `tests/*.test.ts` | Vitest unit tests per lib module. |
 
-Dependency order: `types`/`paths` → `lock` → `store` → (`parser`, `plist`) → `launchctl` → `notifier`/`notify.js` → `schedule` → `reconcile` → UI commands.
+Dependency order: `types`/`paths` → `lock` → `store` → (`parser`, `plist`) → `launchctl` → (`notifier`, `deeplink`) → `fire-reminder` → `schedule` → `reconcile` → UI commands.
 
 ---
 
@@ -965,235 +967,86 @@ git commit -m "feat: add launchctl bootstrap and bootout wrappers" -m " * Loadin
 
 ---
 
-## Task 6: `notify.js` fire script
+## Task 6: `deeplink.ts` + `notifier.ts` + `fire-reminder` command
 
 **Files:**
-- Create: `notify/notify.js`
-- Test: `tests/notify-args.test.ts`, `tests/notify-paths.test.ts`
+- Create: `src/lib/deeplink.ts`, `src/lib/notifier.ts`, `src/fire-reminder.ts`
+- Test: `tests/deeplink.test.ts`, `tests/notifier.test.ts`
 
 **Interfaces:**
-- Produces a self-contained CommonJS Node script (no imports from `src/lib` — plain `node notify.js` cannot `require()` TypeScript sources without extra tooling, and adding a build step just for this would undercut the "small, direct fire script" goal), invoked as:
-  - `node notify.js [--oneshot --id <uuid>] [--missed] -- <body>` — deliver via `terminal-notifier`, titled "Reminder" (or "Reminder (missed)"), then, if `--oneshot`, self-clean.
-- It duplicates the small set of constants/protocol from `src/lib/paths.ts` and `src/lib/lock.ts` (support dir, store path, lock mkdir protocol, label format) rather than sharing code across the TS/CommonJS boundary. `tests/notify-paths.test.ts` guards this duplication by asserting `notify.js`'s path derivation agrees with `src/lib/paths.ts` for the same id, so the two can never silently drift.
-- Exports (via `module.exports`, for the test in Step 4) : `parseArgs`, `isUuid`, `plistPathFor`, `labelFor`.
+- Consumes: `readStore` (`./lib/store`), `removeReminder` (`./lib/store`), `bootout` (`./lib/launchctl`), `plistPathFor`/`isUuid` (`./lib/paths`).
+- Produces:
+  - `src/lib/deeplink.ts`: `buildFireDeepLink(id: string, opts?: { missed?: boolean }): string`.
+  - `src/lib/notifier.ts`: `resolveTerminalNotifier(candidates?: string[]): string` (throws a friendly error if not found).
+  - `src/fire-reminder.ts`: the `fire-reminder` no-view command (default export) — not consumed by other modules, only triggered by `launchd` via the deep link.
 
-> Validated by unit tests for arg parsing/path derivation, plus a manual smoke test against a real `launchd` GUI-domain agent — a cold `launchd`-spawned process behaves differently from one invoked directly in a shell, per `SPEC.md` §9.0, so a direct-shell run alone would not prove delivery.
+> `fire-reminder` runs **inside Raycast's own process**, triggered by `launchd` only `open`-ing a deep link (§9.0/§9.1) — this is why it can `import` the extension's own `src/lib` modules directly instead of duplicating their logic in a standalone script, unlike the two abandoned designs. Validated by unit tests for `deeplink`/`notifier`, plus a manual smoke test that goes through a real `launchd` agent end-to-end (`open` the deep link, not a direct function call), since that is the exact path that differs from a direct invocation per `SPEC.md` §9.0.
 
-- [ ] **Step 1: Write `notify/notify.js`**
+- [ ] **Step 1: Write the failing test for `deeplink.ts`**
 
-```js
-#!/usr/bin/env node
-"use strict";
-
-const { execFileSync } = require("node:child_process");
-const { readFileSync, writeFileSync, renameSync, rmSync, mkdirSync, statSync } = require("node:fs");
-const { homedir } = require("node:os");
-const { join } = require("node:path");
-
-// Mirrors src/lib/paths.ts — duplicated (not shared) because this script
-// runs standalone via `node notify.js`, outside the TS/esbuild toolchain.
-const SUPPORT_DIR = join(homedir(), "Library", "Application Support", "raycast-reminder");
-const STORE_PATH = join(SUPPORT_DIR, "reminders.json");
-const LOCK_PATH = join(SUPPORT_DIR, "reminders.json.lock");
-const LAUNCH_AGENTS_DIR = join(homedir(), "Library", "LaunchAgents");
-const LABEL_PREFIX = "dev.andreimuntean.raycastreminder";
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const isUuid = (s) => UUID_RE.test(s);
-function labelFor(id) {
-  if (!isUuid(id)) throw new Error(`refusing to build label for non-UUID id: ${id}`);
-  return `${LABEL_PREFIX}.${id}`;
-}
-function plistPathFor(id) { return join(LAUNCH_AGENTS_DIR, `${labelFor(id)}.plist`); }
-
-function parseArgs(argv) {
-  const out = { oneshot: false, missed: false, id: null, body: "" };
-  for (let i = 0; i < argv.length; i++) {
-    const tok = argv[i];
-    if (tok === "--oneshot") out.oneshot = true;
-    else if (tok === "--missed") out.missed = true;
-    else if (tok === "--id") out.id = argv[++i];
-    else if (tok === "--") { out.body = argv.slice(i + 1).join(" "); break; }
-  }
-  return out;
-}
-
-function resolveTerminalNotifier() {
-  for (const p of ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"]) {
-    try { execFileSync(p, ["-help"], { stdio: "ignore" }); return p; } catch { /* try next */ }
-  }
-  try { return execFileSync("which", ["terminal-notifier"], { encoding: "utf8" }).trim(); }
-  catch { throw new Error("terminal-notifier not found. Install with: brew install terminal-notifier"); }
-}
-
-// mkdir-based exclusive lock, matching src/lib/lock.ts's protocol exactly so
-// the two processes never race (S5). See tests/notify-paths.test.ts.
-function withLock(fn) {
-  mkdirSync(SUPPORT_DIR, { recursive: true });
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    try { mkdirSync(LOCK_PATH); break; }
-    catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      try { if (Date.now() - statSync(LOCK_PATH).mtimeMs > 30000) { rmSync(LOCK_PATH, { recursive: true }); continue; } }
-      catch { /* lock vanished; retry */ }
-      if (Date.now() > deadline) break; // proceed rather than hang the fire script
-    }
-  }
-  try { return fn(); } finally { try { rmSync(LOCK_PATH, { recursive: true }); } catch { /* already released */ } }
-}
-
-function selfClean(id) {
-  if (!isUuid(id)) return; // S4: never act on a non-UUID id
-  withLock(() => {
-    let store;
-    try { store = JSON.parse(readFileSync(STORE_PATH, "utf8")); } catch { return; }
-    if (!store || !Array.isArray(store.reminders)) return;
-    store.reminders = store.reminders.filter((r) => r.id !== id);
-    const tmp = `${STORE_PATH}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
-    renameSync(tmp, STORE_PATH);
-  });
-  try { execFileSync("launchctl", ["bootout", `gui/${process.getuid()}/${labelFor(id)}`]); } catch { /* already gone */ }
-  try { rmSync(plistPathFor(id), { force: true }); } catch { /* ignore */ }
-}
-
-function main() {
-  const args = parseArgs(process.argv.slice(2));
-  const binary = resolveTerminalNotifier();
-  execFileSync(binary, [
-    "-title", args.missed ? "Reminder (missed)" : "Reminder",
-    "-message", args.body,
-    "-sound", "default",
-  ]); // S2: arg array, no shell; body is data only
-  if (args.oneshot && args.id) selfClean(args.id);
-}
-
-if (require.main === module) main();
-
-module.exports = { parseArgs, isUuid, labelFor, plistPathFor };
-```
-
-- [ ] **Step 2: Write the arg-parsing and path-derivation tests**
-
-`tests/notify-args.test.ts`:
+`tests/deeplink.test.ts`:
 ```ts
 import { describe, it, expect } from "vitest";
-import { parseArgs } from "../notify/notify.js";
-
-describe("notify.js parseArgs", () => {
-  it("parses a one-shot reminder", () => {
-    const id = "11111111-1111-4111-8111-111111111111";
-    expect(parseArgs(["--oneshot", "--id", id, "--", "Call mom"]))
-      .toEqual({ oneshot: true, missed: false, id, body: "Call mom" });
-  });
-
-  it("parses a recurring reminder (no --oneshot)", () => {
-    expect(parseArgs(["--", "Take pills"]))
-      .toEqual({ oneshot: false, missed: false, id: null, body: "Take pills" });
-  });
-
-  it("treats a body that looks like a flag as literal data (S2)", () => {
-    expect(parseArgs(["--", "--oneshot pretend flag; rm -rf ~"]).body)
-      .toBe("--oneshot pretend flag; rm -rf ~");
-  });
-
-  it("marks a missed/backstop delivery", () => {
-    expect(parseArgs(["--missed", "--", "Overdue"]).missed).toBe(true);
-  });
-});
-```
-
-`tests/notify-paths.test.ts` (guards the src/lib/paths.ts ↔ notify.js duplication):
-```ts
-import { describe, it, expect } from "vitest";
-import { labelFor as tsLabelFor, plistPathFor as tsPlistPathFor } from "../src/lib/paths";
-import { labelFor as jsLabelFor, plistPathFor as jsPlistPathFor, isUuid } from "../notify/notify.js";
+import { buildFireDeepLink } from "../src/lib/deeplink";
 
 const ID = "11111111-1111-4111-8111-111111111111";
 
-describe("notify.js path derivation matches src/lib/paths.ts", () => {
-  it("labelFor agrees", () => { expect(jsLabelFor(ID)).toBe(tsLabelFor(ID)); });
-  it("plistPathFor agrees", () => { expect(jsPlistPathFor(ID)).toBe(tsPlistPathFor(ID)); });
-  it("both reject a non-UUID id", () => {
-    expect(isUuid("../evil")).toBe(false);
-    expect(() => jsLabelFor("../evil")).toThrow();
+describe("buildFireDeepLink", () => {
+  it("builds a raycast-x deep link carrying only the id", () => {
+    const url = buildFireDeepLink(ID);
+    expect(url.startsWith("raycast-x://extensions/andreimuntean/raycast-reminder/fire-reminder?arguments=")).toBe(true);
+    const encoded = url.split("arguments=")[1];
+    expect(JSON.parse(decodeURIComponent(encoded))).toEqual({ id: ID });
+  });
+
+  it("includes a missed flag when requested", () => {
+    const url = buildFireDeepLink(ID, { missed: true });
+    const encoded = url.split("arguments=")[1];
+    expect(JSON.parse(decodeURIComponent(encoded))).toEqual({ id: ID, missed: "1" });
+  });
+
+  it("never embeds raw reminder text — only a UUID id (S1/S2)", () => {
+    const url = buildFireDeepLink(ID);
+    expect(url).not.toContain(" "); // a URL built from only fixed strings + a UUID has no spaces
   });
 });
 ```
 
-- [ ] **Step 3: Run tests to verify they pass**
+- [ ] **Step 2: Run test to verify it fails**
 
-Run: `npx vitest run tests/notify-args.test.ts tests/notify-paths.test.ts`
-Expected: PASS (7 tests total).
+Run: `npx vitest run tests/deeplink.test.ts`
+Expected: FAIL — cannot find module `../src/lib/deeplink`.
 
-- [ ] **Step 4: Manual smoke — real launchd delivery**
+- [ ] **Step 3: Implement `src/lib/deeplink.ts`**
 
-`terminal-notifier` behaves differently when invoked directly from a shell vs. spawned cold by `launchd` (§9.0) — this smoke test must go through a real agent, not a direct shell call.
+```ts
+const SCHEME = "raycast-x"; // Raycast 2.0 Beta; see SPEC.md §17 for the GA-rename risk
+const EXTENSION_PATH = "extensions/andreimuntean/raycast-reminder/fire-reminder";
 
-```bash
-brew list terminal-notifier >/dev/null 2>&1 || brew install terminal-notifier
-mkdir -p /tmp/rr-smoke
-cat > /tmp/rr-smoke/smoke.plist <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>dev.andreimuntean.raycastreminder.smoketest</string>
-  <key>ProgramArguments</key><array>
-    <string>$(command -v node)</string>
-    <string>$(pwd)/notify/notify.js</string>
-    <string>--</string><string>Smoke test body</string>
-  </array>
-  <key>RunAtLoad</key><false/>
-</dict></plist>
-EOF
-launchctl bootstrap gui/$(id -u) /tmp/rr-smoke/smoke.plist
-launchctl kickstart -p gui/$(id -u)/dev.andreimuntean.raycastreminder.smoketest
-sleep 2
-launchctl bootout gui/$(id -u)/dev.andreimuntean.raycastreminder.smoketest
-rm -rf /tmp/rr-smoke
-```
-Expected: a "Reminder" notification with body "Smoke test body" visibly appears on screen. Confirm visually — a clean exit code is not sufficient evidence (§9.0: `osascript` exited clean but delivered nothing).
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add notify/notify.js tests/notify-args.test.ts tests/notify-paths.test.ts
-git commit -m "feat: add terminal-notifier fire script" -m " * UNUserNotificationCenter was empirically found to auto-deny with no prompt for
-   any process launchd spawns fresh; terminal-notifier was tested under the same
-   real-launchd conditions and delivered visibly (SPEC S9.0).
- * The script is standalone (no TS imports) since launchd invokes it directly via
-   node; a path-derivation test guards it from drifting out of sync with paths.ts."
+export function buildFireDeepLink(id: string, opts: { missed?: boolean } = {}): string {
+  const args: Record<string, string> = { id };
+  if (opts.missed) args.missed = "1";
+  return `${SCHEME}://${EXTENSION_PATH}?arguments=${encodeURIComponent(JSON.stringify(args))}`;
+}
 ```
 
----
+- [ ] **Step 4: Run test to verify it passes**
 
-## Task 7: `terminal-notifier` resolution + schedule orchestration + reconcile
+Run: `npx vitest run tests/deeplink.test.ts`
+Expected: PASS (3 tests).
 
-**Files:**
-- Create: `src/lib/notifier.ts`, `src/lib/schedule.ts`, `src/lib/reconcile.ts`
-- Test: `tests/notifier.test.ts`, `tests/schedule.test.ts`
-
-**Interfaces:**
-- Consumes: `parse`, `nextOccurrence`, `calendarForOneTime`, `calendarForRecurrence`, `buildPlist`, `bootstrap`, `bootout`, `mutateStore`, `removeReminder`, `readStore`, `plistPathFor`, `labelFor`.
-- Produces:
-  - `src/lib/notifier.ts`: `resolveTerminalNotifier(candidates?: string[]): string` (throws a friendly error if not found), `notifyScriptPath(): string` (absolute path to `notify/notify.js`).
-  - `src/lib/schedule.ts`: `programArgsFor(nodePath: string, scriptPath: string, id: string, text: string, recurring: boolean): string[]`, `createReminder(parsed: ParseResult, deps?: Partial<Deps>): Promise<Reminder>`, `deleteReminder(id: string, deps?: Partial<Deps>): Promise<void>`, `reconcile(now?: Date, deps?: Partial<Deps>): Promise<string[]>`.
-  - `interface Deps { writePlist; bootstrap; bootout; fireMissed; checkNotifier }` (all injectable for tests — no more `ensureApp`/`binaryPath`/priming, since `terminal-notifier` is an external stable binary, not something the extension builds).
-
-- [ ] **Step 1: Write the failing test for `notifier.ts`**
+- [ ] **Step 5: Write the failing test for `notifier.ts`**
 
 `tests/notifier.test.ts`:
 ```ts
 import { describe, it, expect } from "vitest";
-import { resolveTerminalNotifier, notifyScriptPath } from "../src/lib/notifier";
-import { existsSync } from "node:fs";
+import { resolveTerminalNotifier } from "../src/lib/notifier";
 
 describe("resolveTerminalNotifier", () => {
   it("returns the first candidate path that exists", () => {
     // Use a fake candidate list so the test doesn't depend on whether
     // terminal-notifier is actually installed on the machine running it.
-    const fakeExisting = notifyScriptPath(); // any real file on disk
+    const fakeExisting = __filename; // any real file on disk
     expect(resolveTerminalNotifier([fakeExisting, "/does/not/exist"])).toBe(fakeExisting);
   });
 
@@ -1202,37 +1055,20 @@ describe("resolveTerminalNotifier", () => {
       .toThrow(/brew install terminal-notifier/);
   });
 });
-
-describe("notifyScriptPath", () => {
-  it("resolves to the repo's notify/notify.js", () => {
-    expect(notifyScriptPath()).toMatch(/notify[\\/]notify\.js$/);
-  });
-});
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 6: Run test to verify it fails**
 
 Run: `npx vitest run tests/notifier.test.ts`
 Expected: FAIL — cannot find module `../src/lib/notifier`.
 
-- [ ] **Step 3: Implement `src/lib/notifier.ts`**
+- [ ] **Step 7: Implement `src/lib/notifier.ts`**
 
 ```ts
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
 
 const DEFAULT_CANDIDATES = ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"];
-
-function repoRoot(): string {
-  // src/lib/notifier.ts -> ../../ = repo root
-  return join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-}
-
-export function notifyScriptPath(): string {
-  return join(repoRoot(), "notify", "notify.js");
-}
 
 export function resolveTerminalNotifier(candidates: string[] = DEFAULT_CANDIDATES): string {
   for (const p of candidates) {
@@ -1246,12 +1082,148 @@ export function resolveTerminalNotifier(candidates: string[] = DEFAULT_CANDIDATE
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 8: Run test to verify it passes**
 
 Run: `npx vitest run tests/notifier.test.ts`
-Expected: PASS (3 tests).
+Expected: PASS (2 tests).
 
-- [ ] **Step 5: Write the failing test for `schedule.ts`**
+- [ ] **Step 9: Declare the `fire-reminder` command in `package.json`**
+
+Add to the `commands` array (alongside `create-reminder` and `reminders`, added in Tasks 8–9):
+```json
+{
+  "name": "fire-reminder",
+  "title": "Fire Reminder",
+  "description": "Internal: invoked by launchd via deep link to deliver a reminder notification.",
+  "mode": "no-view",
+  "arguments": [
+    { "name": "id", "placeholder": "Reminder ID", "type": "text", "required": true },
+    { "name": "missed", "placeholder": "Missed", "type": "text", "required": false }
+  ]
+}
+```
+
+- [ ] **Step 10: Implement `src/fire-reminder.ts`**
+
+```ts
+import { execFileSync } from "node:child_process";
+import { rmSync } from "node:fs";
+import type { LaunchProps } from "@raycast/api";
+import { readStore, removeReminder } from "./lib/store";
+import { bootout } from "./lib/launchctl";
+import { plistPathFor, isUuid } from "./lib/paths";
+import { resolveTerminalNotifier } from "./lib/notifier";
+
+export default async function Command(props: LaunchProps<{ arguments: Arguments.FireReminder }>) {
+  const { id, missed } = props.arguments;
+  if (!isUuid(id)) return; // S4: refuse to act on a malformed id
+
+  const reminder = readStore().reminders.find((r) => r.id === id);
+  if (!reminder) return; // already cleaned up (e.g. by reconcile) — no-op, avoids a double-fire
+
+  const binary = resolveTerminalNotifier();
+  execFileSync(binary, [
+    "-title", missed ? "Reminder (missed)" : "Reminder",
+    "-message", reminder.text,
+    "-sound", "default",
+  ]); // S2: arg array, no shell; reminder text is data only
+
+  if (reminder.recurrence === null) {
+    try { bootout(id); } catch { /* agent may already be gone */ }
+    try { rmSync(plistPathFor(id), { force: true }); } catch { /* ignore */ }
+    await removeReminder(id);
+  }
+}
+```
+
+`Arguments.FireReminder` is generated by the Raycast CLI from the `arguments` schema declared in Step 9 (into the gitignored `raycast-env.d.ts`) — it is not hand-authored.
+
+- [ ] **Step 11: Typecheck**
+
+Run: `npx tsc --noEmit`
+Expected: exits 0. (Requires `ray develop` or `ray build` to have run at least once so `raycast-env.d.ts` exists with the `Arguments.FireReminder` type — see Task 8's manual run step.)
+
+- [ ] **Step 12: Manual smoke — real launchd → deep link → Raycast → terminal-notifier**
+
+This is the one path that must be proven end-to-end through a real `launchd` agent, not a direct function call or shell invocation — per `SPEC.md` §9.0, `launchd`-spawned processes behave categorically differently from Raycast-mediated ones on this machine.
+
+```bash
+brew list terminal-notifier >/dev/null 2>&1 || brew install terminal-notifier
+# Ensure Raycast 2.0 Beta is running and `ray develop`/`@raycast/api@latest dev`
+# has imported this extension into it (Task 8's manual run covers this).
+
+# Seed a real reminder directly in the store so fire-reminder has something to look up:
+node -e "
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const dir = path.join(os.homedir(), 'Library', 'Application Support', 'raycast-reminder');
+fs.mkdirSync(dir, { recursive: true });
+const id = '99999999-9999-4999-8999-999999999999';
+fs.writeFileSync(path.join(dir, 'reminders.json'), JSON.stringify({
+  version: 1,
+  reminders: [{ id, text: 'Manual smoke test', fireAt: new Date().toISOString(), recurrence: null, plistPath: '/tmp/smoke.plist', createdAt: new Date().toISOString() }],
+}, null, 2));
+console.log(id);
+"
+
+ID="99999999-9999-4999-8999-999999999999"
+URL="raycast-x://extensions/andreimuntean/raycast-reminder/fire-reminder?arguments=$(node -e "console.log(encodeURIComponent(JSON.stringify({id:'$ID'})))")"
+
+mkdir -p /tmp/rr-smoke
+cat > /tmp/rr-smoke/smoke.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.andreimuntean.raycastreminder.smoketest</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/open</string>
+    <string>$URL</string>
+  </array>
+  <key>RunAtLoad</key><false/>
+</dict></plist>
+EOF
+launchctl bootstrap gui/$(id -u) /tmp/rr-smoke/smoke.plist
+launchctl kickstart -p gui/$(id -u)/dev.andreimuntean.raycastreminder.smoketest
+sleep 3
+launchctl bootout gui/$(id -u)/dev.andreimuntean.raycastreminder.smoketest
+rm -rf /tmp/rr-smoke
+```
+Expected: a "Reminder" notification with body "Manual smoke test" visibly appears on screen. Confirm visually — a clean exit code is not sufficient evidence (§9.0: two prior approaches both exited clean while delivering nothing). The very first trigger may show Raycast's one-time approval prompt (§9.1) — it does not surface itself, so check Raycast Beta directly if nothing appears, approve "Always Allow," then re-run to confirm subsequent fires are silent.
+
+- [ ] **Step 13: Commit**
+
+```bash
+git add src/lib/deeplink.ts src/lib/notifier.ts src/fire-reminder.ts package.json tests/deeplink.test.ts tests/notifier.test.ts
+git commit -m "feat: add fire-reminder command and terminal-notifier delivery" -m " * Two prior designs (a Swift UNUserNotificationCenter helper, then a standalone
+   notify.js invoking terminal-notifier) both failed because launchd cannot
+   itself be the direct parent of a process that posts a visible notification
+   on this machine, regardless of tool (SPEC S9.0).
+ * Routes delivery through Raycast instead: launchd only opens a deep link
+   carrying a UUID id, and fire-reminder — running inside Raycast's own
+   process — looks up the reminder and calls terminal-notifier directly,
+   reusing the extension's own store/launchctl/paths modules with no
+   duplicated protocol. Verified end-to-end through a real launchd agent."
+```
+
+---
+
+## Task 7: Schedule orchestration + reconcile
+
+**Files:**
+- Create: `src/lib/schedule.ts`, `src/lib/reconcile.ts`
+- Test: `tests/schedule.test.ts`
+
+**Interfaces:**
+- Consumes: `parse`/`ParseResult` (`./parser`), `calendarForOneTime`/`calendarForRecurrence`/`buildPlist` (`./plist`), `bootstrap`/`bootout` (`./launchctl`), `mutateStore`/`removeReminder`/`readStore` (`./store`), `plistPathFor`/`labelFor`/`STORE_PATH` (`./paths`), `withLock` (`./lock`), `buildFireDeepLink` (`./deeplink`), `resolveTerminalNotifier` (`./notifier`).
+- Produces:
+  - `programArgsFor(id: string): string[]` — always `["/usr/bin/open", buildFireDeepLink(id)]`; unlike the abandoned `notify.js` design, this needs no recurrence/text parameters at all, since `fire-reminder` looks the reminder up by id at fire time instead of receiving it through `launchd`.
+  - `createReminder(parsed: ParseResult, deps?: Partial<Deps>): Promise<Reminder>`
+  - `deleteReminder(id: string, deps?: Partial<Deps>): Promise<void>`
+  - `reconcile(now?: Date, deps?: Partial<Deps>): Promise<string[]>`
+  - `interface Deps { writePlist; bootstrap; bootout; fireMissed; checkNotifier }` — `fireMissed` now calls `terminal-notifier` directly (no `notify.js`/Node-path indirection), since `reconcile` runs inside the same Raycast process as everything else, never spawned by `launchd`.
+
+- [ ] **Step 1: Write the failing test**
 
 `tests/schedule.test.ts`:
 ```ts
@@ -1259,6 +1231,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import { rmSync } from "node:fs";
 import { SUPPORT_DIR } from "../src/lib/paths";
 import { readStore, mutateStore } from "../src/lib/store";
+import { buildFireDeepLink } from "../src/lib/deeplink";
 import { programArgsFor, createReminder, deleteReminder, reconcile } from "../src/lib/schedule";
 import type { ParseResult } from "../src/lib/parser";
 
@@ -1281,17 +1254,10 @@ const noopDeps = () => {
   };
 };
 
-describe("programArgsFor (S2)", () => {
-  it("one-time includes --oneshot --id and body after --", () => {
+describe("programArgsFor", () => {
+  it("opens the fire-reminder deep link for the given id — no recurrence/text needed (S1/S2)", () => {
     const id = "11111111-1111-4111-8111-111111111111";
-    expect(programArgsFor("/usr/bin/node", "/x/notify.js", id, "Call mom", false))
-      .toEqual(["/usr/bin/node", "/x/notify.js", "--oneshot", "--id", id, "--", "Call mom"]);
-  });
-
-  it("recurring has no --oneshot and body after --", () => {
-    const id = "11111111-1111-4111-8111-111111111111";
-    expect(programArgsFor("/usr/bin/node", "/x/notify.js", id, "Take pills", true))
-      .toEqual(["/usr/bin/node", "/x/notify.js", "--", "Take pills"]);
+    expect(programArgsFor(id)).toEqual(["/usr/bin/open", buildFireDeepLink(id)]);
   });
 });
 
@@ -1347,12 +1313,12 @@ describe("reconcile", () => {
 });
 ```
 
-- [ ] **Step 6: Run test to verify it fails**
+- [ ] **Step 2: Run test to verify it fails**
 
 Run: `npx vitest run tests/schedule.test.ts`
 Expected: FAIL — cannot find module `../src/lib/schedule`.
 
-- [ ] **Step 7: Implement `src/lib/schedule.ts`**
+- [ ] **Step 3: Implement `src/lib/schedule.ts`**
 
 ```ts
 import { randomUUID } from "node:crypto";
@@ -1364,7 +1330,8 @@ import { mutateStore, readStore, removeReminder } from "./store";
 import { withLock } from "./lock";
 import { buildPlist, calendarForOneTime, calendarForRecurrence } from "./plist";
 import { bootstrap as realBootstrap, bootout as realBootout } from "./launchctl";
-import { resolveTerminalNotifier, notifyScriptPath } from "./notifier";
+import { buildFireDeepLink } from "./deeplink";
+import { resolveTerminalNotifier } from "./notifier";
 import type { Reminder } from "./types";
 import type { ParseResult } from "./parser";
 
@@ -1381,7 +1348,9 @@ const realDeps: Deps = {
   bootstrap: (path) => realBootstrap(path),
   bootout: (id) => realBootout(id),
   fireMissed: (text) => {
-    execFileSync(process.execPath, [notifyScriptPath(), "--missed", "--", text], { stdio: "ignore", timeout: 10000 });
+    // reconcile runs inside the same Raycast process as everything else — it
+    // is never spawned by launchd, so it can call terminal-notifier directly.
+    execFileSync(resolveTerminalNotifier(), ["-title", "Reminder (missed)", "-message", text, "-sound", "default"]);
   },
   checkNotifier: () => { resolveTerminalNotifier(); }, // throws a friendly error if missing
 };
@@ -1390,18 +1359,14 @@ function merge(deps?: Partial<Deps>): Deps {
   return { ...realDeps, ...(deps ?? {}) };
 }
 
-export function programArgsFor(nodePath: string, scriptPath: string, id: string, text: string, recurring: boolean): string[] {
-  // S2: user text is the final element, after the `--` sentinel — never a flag.
-  return recurring
-    ? [nodePath, scriptPath, "--", text]
-    : [nodePath, scriptPath, "--oneshot", "--id", id, "--", text];
+export function programArgsFor(id: string): string[] {
+  return ["/usr/bin/open", buildFireDeepLink(id)];
 }
 
 export async function createReminder(parsed: ParseResult, depsIn?: Partial<Deps>): Promise<Reminder> {
   const deps = merge(depsIn);
   deps.checkNotifier(); // fail fast in the extension, not silently at fire time
   const id = randomUUID();
-  const recurring = parsed.recurrence !== null;
   const reminder: Reminder = {
     id,
     text: parsed.text,
@@ -1413,7 +1378,7 @@ export async function createReminder(parsed: ParseResult, depsIn?: Partial<Deps>
 
   const xml = buildPlist({
     label: labelFor(id),
-    programArgs: programArgsFor(process.execPath, notifyScriptPath(), id, parsed.text, recurring),
+    programArgs: programArgsFor(id),
     calendar: parsed.recurrence ? calendarForRecurrence(parsed.recurrence) : calendarForOneTime(parsed.fireAt),
   });
 
@@ -1467,29 +1432,32 @@ function toLocalIso(d: Date): string {
 }
 ```
 
-- [ ] **Step 8: Create `src/lib/reconcile.ts` (re-export for a clean import surface)**
+- [ ] **Step 4: Create `src/lib/reconcile.ts` (re-export for a clean import surface)**
 
 ```ts
 export { reconcile } from "./schedule";
 ```
 
-- [ ] **Step 9: Run test to verify it passes**
+- [ ] **Step 5: Run test to verify it passes**
 
 Run: `npx vitest run tests/schedule.test.ts`
 Expected: PASS (all schedule + reconcile tests).
 
-- [ ] **Step 10: Run the full suite**
+- [ ] **Step 6: Run the full suite**
 
 Run: `npx vitest run`
 Expected: PASS — all suites green.
 
-- [ ] **Step 11: Commit**
+- [ ] **Step 7: Commit**
 
 ```bash
-git add src/lib/notifier.ts src/lib/schedule.ts src/lib/reconcile.ts tests/notifier.test.ts tests/schedule.test.ts
+git add src/lib/schedule.ts src/lib/reconcile.ts tests/schedule.test.ts
 git commit -m "feat: add schedule orchestration and reconcile backstop" -m " * Creating a reminder must check terminal-notifier is installed, persist, write a
    plist, and bootstrap as one unit; injectable deps keep that flow testable
    without touching launchd or requiring terminal-notifier in the test environment.
+ * The plist's only payload is a deep-link URL carrying a UUID id — no recurrence
+   or text distinction is needed at schedule time, since fire-reminder looks the
+   reminder up itself when triggered.
  * reconcile fires reminders missed while the Mac was off, checking presence inside
    the lock so it never double-fires with the launchd wake path (§11)."
 ```
@@ -1593,10 +1561,17 @@ npm run lint
 ```
 Expected: both exit 0.
 
-- [ ] **Step 4: Manual run**
+- [ ] **Step 4: Manual run (targeting Raycast 2.0 Beta)**
 
-Run: `npm run dev` (starts `ray develop`), then in Raycast run "Create Reminder", type `Test in 1 minute`, confirm the Preview updates, submit.
-Expected: success toast; after ~1 minute a persistent notification "Reminder — Test" appears; the LaunchAgent self-removes afterward (`ls ~/Library/LaunchAgents | grep raycastreminder` is empty for that id).
+Requires Node ≥22.22.2 (`nvm install 22.22.2 && nvm use 22.22.2` if not already active) — the pinned `@raycast/api`/`ray` CLI predates Beta-detection support; `npm run dev` now runs `ray dev`, which auto-detects a running Beta app. Ensure Raycast 2.0 Beta (not stable v1) is running, then:
+
+```bash
+nvm use 22.22.2
+npm run dev
+```
+
+In Raycast Beta, run "Create Reminder", type `Test in 1 minute`, confirm the Preview updates, submit.
+Expected: success toast. The very first time `fire-reminder` is triggered (~1 minute later), Raycast Beta shows a one-time approval prompt that does **not** proactively surface itself — if nothing appears after a minute, open Raycast Beta directly and approve "Always Allow" (§9.1), then create a second test reminder to confirm subsequent fires are silent. Once approved: a persistent "Reminder — Test" notification appears; the LaunchAgent self-removes afterward (`ls ~/Library/LaunchAgents | grep raycastreminder` is empty for that id).
 
 - [ ] **Step 5: Commit**
 
@@ -1733,19 +1708,21 @@ git commit -m "feat: add Reminders list command" -m " * Opening the list is also
 ## Self-Review (completed against SPEC.md)
 
 **Spec coverage:**
-- §4 launchd reliability model → Tasks 4, 5 (plist + launchctl). ✓
+- §4 launchd reliability model (incl. the "Raycast must be running" revision) → Tasks 4–7; captured explicitly in the plan header's revision note. ✓
 - §6 reminders.json + locking (S5) → Task 2. ✓
-- §7 LaunchAgent plists, `RunAtLoad=false` → Task 4. ✓
+- §7 LaunchAgent plists (`open` + deep link only, `RunAtLoad=false`) → Task 4 (generation), Task 7 (`programArgsFor`). ✓
 - §8 recurrence patterns → Tasks 3 (parse) + 4 (calendar mapping), incl. weekdays array. ✓
-- §9 notify.js + terminal-notifier resolution, `--oneshot` self-clean (S4) → Tasks 6–7. §9.0 rejected-approach record (Swift/`UNUserNotificationCenter`, `osascript`) → captured in the plan's revision note and Task 6's smoke-test rationale. ✓
+- §9 `fire-reminder` command, `deeplink.ts`, `notifier.ts`, self-clean (S4) → Task 6. §9.0's three-approach rejected-approach record (Swift/`UNUserNotificationCenter`, standalone `notify.js`, then Raycast-mediated deep link) → captured in the plan header's revision note and Task 6's manual-smoke rationale. ✓
 - §10.1 Create command + up-front `terminal-notifier` check → Task 8. ✓
-- §10.2 Reminders list + delete/edit → Task 9. ✓
+- §10.2 `fire-reminder` internal command + one-time approval → Task 6 (Steps 9–12). ✓
+- §10.3 Reminders list + delete/edit → Task 9. ✓
 - §11 reconcile + double-fire guard → Task 7. ✓
 - §12 no gradients / Phosphor icons → Tasks 8–9. ✓
-- §13 tests (chrono, recurrence, plist snapshot + injection, lock/store, notify.js arg/path parity) → Tasks 2–7. ✓
-- §15 S1–S5 → S1 Task 4, S2 Tasks 5/6/7, S3 retired (no longer applicable — Task 6/7 rationale), S4 Tasks 6/5, S5 Tasks 2/7. ✓
+- §13 tests (chrono, recurrence, plist snapshot, lock/store, deep-link encoding, notifier resolution) → Tasks 2–7. ✓
+- §15 S1–S5 → S1 narrowed to plist-generation practice only (Task 4), S2 Tasks 5/6/7, S3 retired (Task 6 rationale), S4 Task 6 (`fire-reminder` self-clean), S5 Tasks 2/7. ✓
 - §16 scale → Global Constraints (no bound enforced). ✓
+- §17 Beta toolchain (Node ≥22.22.2, `ray dev`, `raycast-x://`, GA-rename risk, first-run approval) → package.json `engines`/scripts + Task 8 Step 4. ✓
 
 **Placeholder scan:** no TBD/TODO; every code step contains full code. ✓
 
-**Type consistency:** `Recurrence`/`Reminder`/`Store` (Task 1) used unchanged throughout; `Deps` (Task 7) matches its test injections (`checkNotifier`/`fireMissed` replacing the retired `ensureApp`/`binaryPath`); `programArgsFor`, `createReminder`, `deleteReminder`, `reconcile` signatures match their call sites in Tasks 8–9; `notify.js`'s `labelFor`/`plistPathFor` are asserted equal to `src/lib/paths.ts`'s by `tests/notify-paths.test.ts` so the intentional duplication can't silently drift. ✓
+**Type consistency:** `Recurrence`/`Reminder`/`Store` (Task 1) used unchanged throughout; `Deps` (Task 7) matches its test injections (`checkNotifier`/`fireMissed`, the latter now calling `terminal-notifier` directly instead of via a script); `programArgsFor(id)` (Task 7) matches its single-argument call site in `createReminder` and its test in Task 7 Step 1; `fire-reminder.ts` (Task 6) imports `readStore`/`removeReminder`/`bootout`/`plistPathFor`/`isUuid` with the exact signatures defined in Tasks 1, 2, and 5 — no duplicated protocol anywhere, unlike the abandoned `notify.js` design. ✓

@@ -31,20 +31,23 @@
     }
   ],
   "dependencies": {
-    "@raycast/api": "^1.80.0",
+    "@raycast/api": "^1.104.23",
     "chrono-node": "^2.7.7",
     "plist": "^3.1.0"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
+    "@types/node": "^22.22.2",
     "@types/plist": "^3.0.5",
     "@types/react": "^18.3.0",
     "typescript": "^5.5.0",
     "vitest": "^2.0.0"
   },
+  "engines": {
+    "node": ">=22.22.2"
+  },
   "scripts": {
     "build": "ray build",
-    "dev": "ray develop",
+    "dev": "ray dev",
     "lint": "ray lint",
     "test": "vitest run",
     "test:watch": "vitest"
