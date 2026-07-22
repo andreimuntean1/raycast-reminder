@@ -1,7 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const SUPPORT_DIR = join(homedir(), "Library", "Application Support", "raycast-reminder");
+// Overridable so tests can isolate to a temp dir and never touch real user data.
+export const SUPPORT_DIR =
+  process.env.RAYCAST_REMINDER_SUPPORT_DIR ??
+  join(homedir(), "Library", "Application Support", "raycast-reminder");
 export const STORE_PATH = join(SUPPORT_DIR, "reminders.json");
 export const LOCK_PATH = join(SUPPORT_DIR, "reminders.json.lock"); // used as a lock *directory*
 export const LAUNCH_AGENTS_DIR = join(homedir(), "Library", "LaunchAgents");

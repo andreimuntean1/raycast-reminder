@@ -18,5 +18,3 @@ export interface Store {
   version: 1;
   reminders: Reminder[];
 }
-
-export const EMPTY_STORE: Store = { version: 1, reminders: [] };
