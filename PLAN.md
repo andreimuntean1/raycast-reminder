@@ -977,7 +977,7 @@ git commit -m "feat: add launchctl bootstrap and bootout wrappers" -m " * Loadin
 - Consumes: `readStore` (`./lib/store`), `removeReminder` (`./lib/store`), `bootout` (`./lib/launchctl`), `plistPathFor`/`isUuid` (`./lib/paths`).
 - Produces:
   - `src/lib/deeplink.ts`: `buildFireDeepLink(id: string, opts?: { missed?: boolean }): string`.
-  - `src/lib/notifier.ts`: `resolveTerminalNotifier(candidates?: string[]): string` (throws a friendly error if not found).
+  - `src/lib/notifier.ts`: `resolveTerminalNotifier(candidates?: string[], which?: (name: string) => string): string` (throws a friendly error if not found; `which` is injectable so tests never depend on whether `terminal-notifier` is actually installed on the machine running them).
   - `src/fire-reminder.ts`: the `fire-reminder` no-view command (default export) — not consumed by other modules, only triggered by `launchd` via the deep link.
 
 > `fire-reminder` runs **inside Raycast's own process**, triggered by `launchd` only `open`-ing a deep link (§9.0/§9.1) — this is why it can `import` the extension's own `src/lib` modules directly instead of duplicating their logic in a standalone script, unlike the two abandoned designs. Validated by unit tests for `deeplink`/`notifier`, plus a manual smoke test that goes through a real `launchd` agent end-to-end (`open` the deep link, not a direct function call), since that is the exact path that differs from a direct invocation per `SPEC.md` §9.0.
@@ -1051,7 +1051,11 @@ describe("resolveTerminalNotifier", () => {
   });
 
   it("throws a friendly, actionable error when nothing is found", () => {
-    expect(() => resolveTerminalNotifier(["/definitely/not/here"]))
+    // Inject a `which` that always misses — on a machine that already has
+    // terminal-notifier installed (e.g. after Task 6's own smoke test), the
+    // real `which` would find it and this test would falsely pass otherwise.
+    const alwaysMiss = () => { throw new Error("not found"); };
+    expect(() => resolveTerminalNotifier(["/definitely/not/here"], alwaysMiss))
       .toThrow(/brew install terminal-notifier/);
   });
 });
@@ -1070,12 +1074,15 @@ import { execFileSync } from "node:child_process";
 
 const DEFAULT_CANDIDATES = ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"];
 
-export function resolveTerminalNotifier(candidates: string[] = DEFAULT_CANDIDATES): string {
+export function resolveTerminalNotifier(
+  candidates: string[] = DEFAULT_CANDIDATES,
+  which: (name: string) => string = (name) => execFileSync("which", [name], { encoding: "utf8" }).trim(),
+): string {
   for (const p of candidates) {
     if (existsSync(p)) return p;
   }
   try {
-    const found = execFileSync("which", ["terminal-notifier"], { encoding: "utf8" }).trim();
+    const found = which("terminal-notifier");
     if (found) return found;
   } catch { /* fall through to the hard error below */ }
   throw new Error("terminal-notifier not found. Install with: brew install terminal-notifier");
@@ -1554,12 +1561,17 @@ export default function CreateReminder() {
 
 - [ ] **Step 3: Typecheck + lint**
 
+`ray build`/`ray dev` needs every command declared in `package.json` to have a real entry point before it will generate `raycast-env.d.ts` (the source of the `Arguments.FireReminder` type `fire-reminder.ts` needs) — so this step only fully passes once `create-reminder.tsx` and `reminders.tsx` (this task and Task 9) both exist. Two real issues surfaced getting a clean typecheck here, both fixed directly rather than worked around:
+
+- **`@types/node` pinned to a version that doesn't exist.** `package.json` originally pinned `"@types/node": "^22.22.2"` on the assumption that `@types/node` mirrors the Node.js runtime version exactly — it doesn't; `@types/node`'s own release numbering is independent, and no `22.22.x` release exists. This sent `npm install` into a genuine, reproducible infinite resolver loop (confirmed via `~/.npm/_logs/*.log` showing thousands of repeating `placeDep ROOT @types/node@ REPLACE` lines, bouncing between the impossible root requirement and `vitest`'s transitive `@types/node@26.1.1`) rather than a normal `ERESOLVE` failure — it never converges, so don't just wait longer. Fix: pin to an actually-published version, `^22.20.0`.
+- **`raycast-env.d.ts` not in `tsconfig.json`'s `include`.** The generated types file lives at the repo root; `tsconfig.json`'s original `include: ["src/**/*", "tests/**/*"]` never picked it up, so `tsc` couldn't see the `Arguments`/`Preferences` ambient namespaces even after a successful `ray build`. Fix: add `"raycast-env.d.ts"` to `include`.
+
 Run:
 ```bash
 npx tsc --noEmit
 npm run lint
 ```
-Expected: both exit 0.
+Expected: `tsc` exits 0. `ray lint` will report one error — `Invalid author "andreimuntean"` — because it validates the manifest's `author` field against the public Raycast Store registry; this extension is intentionally never published (SPEC.md Non-Goals), so this specific failure is expected and not something to fix. ESLint/Prettier aren't installed, so no code-style check runs as part of `lint` here.
 
 - [ ] **Step 4: Manual run (targeting Raycast 2.0 Beta)**
 
